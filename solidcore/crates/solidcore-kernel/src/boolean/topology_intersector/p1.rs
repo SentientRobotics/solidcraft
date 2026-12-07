@@ -2692,7 +2692,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // stands in for that speck's span, so grow its tolerance to twice the gained gap
         // (`AssertValid` tests 0-3 check half the vertex tolerance), covering any shift the
         // WR-306 edge-interval fit above made.
-        let gain = crate::geom::tol::gap_gain(k);
         let skipped = mgr.skipped_speck_vertices().to_vec();
         for (v, imprint_gap, p0, p1) in skipped {
             if brep.vertex_brep(v)?.is_none() {
@@ -2701,7 +2700,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             let cur_gap = ClassGeometry::classification_vertex_point(&*brep, v)
                 .map_or(0.0, |vp| max2(vp.distance(p0), vp.distance(p1)));
             let gap = max2(imprint_gap, cur_gap);
-            let min_tol = zone_tol3d(k, 2.0 * gain * gap);
+            let min_tol = crate::geom::tol::vertex_tol_covering_gap(k, gap);
             brep.set_topology_tolerance(k, v, min_tol, true, true)?;
         }
 

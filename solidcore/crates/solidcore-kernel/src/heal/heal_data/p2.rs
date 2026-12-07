@@ -3346,7 +3346,10 @@ impl<O: LoopObject> HealData<O> {
             // The proof is asked from the size class's limit, not a raised one: the check
             // proves nothing below the raised limit, and §8 holds whatever the check asks.
             let twice_gap = 2.0 * max_vertex_edge_gap_3d_length.max(max_vertex_face_gap_3d_length);
-            let covered = zone_tol3d(k, gap_gain(k) * twice_gap);
+            let covered = crate::geom::tol::vertex_tol_covering_gap(
+                k,
+                max_vertex_edge_gap_3d_length.max(max_vertex_face_gap_3d_length),
+            );
             let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
             let zone_tol_3d = if twice_gap > zone_tol_3d
                 && covered < GROWTH_PAST_RATIO * limit

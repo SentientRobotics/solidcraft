@@ -1252,7 +1252,8 @@ pub struct UvTrimCurveGaps {
 /// `CreateUVTrimCurves`: gives every edge use of the face a UV trim curve (the best of
 /// `opt_uv_curves` with their orientations when given, else a new drop), closes small
 /// UV gaps between consecutive edge uses away from poles, and with
-/// `adjust_tolerances` raises vertex tolerances to twice their 3D gap. Returns the gap
+/// `adjust_tolerances` raises vertex tolerances under twice their 3D gap to
+/// [`crate::geom::tol::vertex_tol_covering_gap`] (not upstream: twice the gap). Returns the gap
 /// statistics.
 ///
 /// # Errors
@@ -1504,8 +1505,11 @@ fn create_uv_trim_curves_body(
                 count_3d += 1;
                 max_3d_gap = smos_max(max_3d_gap, gap_3d);
 
+                // Below twice the gap the check refuses the vertex; the cover is grown by
+                // the gap gain so that the check's own measure of the gap passes too.
                 if adjust_tolerances && b.vertex(v)?.tolerance < 2.0 * gap_3d {
-                    vertex::set_tolerance(b, v, 2.0 * gap_3d, true, true)?;
+                    let cover = crate::geom::tol::vertex_tol_covering_gap(k, gap_3d);
+                    vertex::set_tolerance(b, v, cover, true, true)?;
                 }
             }
         }

@@ -373,6 +373,21 @@ pub fn gap_gain(k: &Kernel) -> f64 {
     k.tolerances.tol_gap_gain
 }
 
+/// The vertex tolerance that covers a 3D gap `gap` of the vertex: twice the gap (the body
+/// check passes a vertex gap up to half the vertex tolerance), times the [`gap_gain`]
+/// (`SmTol::GetGapGain`). The gain is what makes it cover the gap as the check measures it:
+/// the check measures the gap again, its own way (the vertex's foot on the read-back edge),
+/// and that measure differs from the one the tolerance was set from by the rounding of the
+/// coordinates (a few units in the last place of their size), so a tolerance of exactly
+/// twice the gap fails the check by a rounding error about half the time (T-5008: a gap of
+/// `8.48852828326681e-6` against half its tolerance `8.4885282823895e-6`, 8.8e-16 over at
+/// coordinates of 143). The gain's 10% covers that rounding at every size the tolerance
+/// can take.
+#[must_use]
+pub fn vertex_tol_covering_gap(k: &Kernel, gap: f64) -> f64 {
+    zone_tol3d(k, 2.0 * gap_gain(k) * gap)
+}
+
 /// The system zone tolerance (`SmTol::GetZoneTol3d(SmSmallTopoType)`): multiplied by
 /// the large/small size ratio for small topology.
 #[must_use]
@@ -1669,6 +1684,27 @@ mod tests {
         assert_eq!(model_size_estimate(&k), 50.0);
         let k = kernel(50000.0, -2.0);
         assert_eq!(zone_tol_3d(&k, SmallTopoType::ForceSmallSize), 2.0e-4);
+    }
+
+    /// T-5008: the vertex tolerance a 3D gap is covered with passes the body check's half
+    /// tolerance with room for the check's own measure of the gap. The gap and the
+    /// coordinates' size are T-5008's (a gap of `8.48852828326681e-6` re-measured
+    /// `8.8e-16` larger at coordinates of 143): twice the gap failed by that rounding.
+    #[test]
+    fn a_covered_vertex_gap_passes_a_check_that_measures_it_again() {
+        let k = Kernel::default();
+        let gap = 8.48852828326681e-6;
+        let remeasured = gap + 8.8e-16;
+        assert!(
+            remeasured > (2.0 * gap) / 2.0,
+            "twice the gap does not fail the re-measure"
+        );
+        let cover = vertex_tol_covering_gap(&k, gap);
+        // the gain's room over the gap: 10% of it, far past the rounding at |p| = 143 (one
+        // unit in the last place is 2.8e-14 there, 64 of them 1.8e-12)
+        assert!(cover / 2.0 - gap >= 0.1 * gap * (1.0 - 1e-12), "{cover:e}");
+        let ulp = 143f64.next_up() - 143.0;
+        assert!(cover / 2.0 > remeasured + 64.0 * ulp, "{cover:e}");
     }
 
     #[test]
