@@ -698,8 +698,8 @@ fn read_session(
         // cache the signature does not cover (as `doc.open`). Read from the bytes already read, so
         // the model and that decision come from one file.
         let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
-        let saved = if solidcraft_engine::profile::enabled() { None } else { saved };
+        // `--profile` (or SOLIDCRAFT_PROFILE) records the open as it is, with the model the file
+        // keeps: profiling the evaluation instead takes SOLIDCRAFT_NO_MODEL_CACHE.
         for warning in
             solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
         {

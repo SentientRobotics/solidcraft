@@ -7093,6 +7093,37 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.model.is_current(&opened.doc), "and is edited as any design");
     }
 
+    /// The leading imports of a stale model cache are taken only for the import that computed
+    /// them: a design whose import was edited (another STEP file) is evaluated from its timeline.
+    #[test]
+    fn a_stale_models_leading_import_is_not_taken_for_an_edited_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = |name: &str, height: f64| {
+            let path = dir.path().join(name);
+            let mut part = Session::default();
+            part.execute("solid.box", &json!({"length": 10, "width": 20, "height": height})).unwrap();
+            part.execute("file.export", &json!({"path": path})).unwrap();
+            path
+        };
+        let build = |step: &std::path::Path| {
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": step, "link": false})).unwrap();
+            s.execute("solid.cylinder", &json!({"diameter": 4, "height": 50, "operation": "new_body"})).unwrap();
+            for (_, checks) in s.model.running_import_checks() {
+                checks.wait();
+            }
+            s.settle_import_checks();
+            s
+        };
+        let original = build(&export("a.step", 30.0));
+        let edited = build(&export("b.step", 40.0));
+        let (saved, _) = saved_geometry_now(&original, &original.doc).expect("a model to save");
+        let taken = saved.leading_imports(&original.doc).expect("the import leads the timeline");
+        assert!(solidcraft_doc::Model::adopt(&original.doc, &taken).is_ok(), "taken for the design it was saved for");
+        let taken = saved.leading_imports(&edited.doc);
+        assert!(taken.is_none_or(|taken| solidcraft_doc::Model::adopt(&edited.doc, &taken).is_err()), "never for an edited import");
+    }
+
     /// A design file whose model cache another build computed (an earlier version, or the same
     /// one on another platform) is evaluated again by `doc.open`, as before; the caller that asked
     /// is first given the design as that cache has it, view only: nothing that would change, save

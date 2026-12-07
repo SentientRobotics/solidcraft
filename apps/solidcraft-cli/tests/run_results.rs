@@ -187,6 +187,44 @@ fn script_relative_restores_the_callers_folder_for_profiling_even_after_an_error
     }
 }
 
+/// A profile of `run --in` is of the open as it is: a design saved with its model opens from it,
+/// so its STEP import is not read again (a profile of a 145 MB import's design said 179 s where the
+/// open takes 11). SOLIDCRAFT_NO_MODEL_CACHE still profiles the evaluation.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_of_a_saved_design_is_of_the_open_from_its_model() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.step");
+    let design = dir.0.join("design.sc");
+    let make = dir.0.join("make.json");
+    std::fs::write(
+        &make,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}},
+            {"command": "file.export_step", "params": {"path": part.to_string_lossy()}},
+            {"command": "file.new", "params": {}},
+            {"command": "file.insert_step", "params": {"path": part.to_string_lossy(), "link": false}},
+            {"command": "solid.cylinder", "params": {"diameter": 1, "height": 9, "operation": "new_body"}},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli().current_dir(&dir.0).arg("run").arg(&make).arg("--save").arg(&design).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let reads = |no_cache: bool| {
+        let mut run = cli();
+        if no_cache {
+            run.env("SOLIDCRAFT_NO_MODEL_CACHE", "1");
+        }
+        let output = run.current_dir(&dir.0).args(["run", "--quiet", "--in"]).arg(&design).args(["--profile-out", "trace.json"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("trace.json")).unwrap()).unwrap();
+        trace["traceEvents"].as_array().unwrap().iter().filter(|e| e["ph"] == "X" && e["name"] == "step.read_solid").count()
+    };
+    assert_eq!(reads(false), 0, "the import comes from the saved model");
+    assert!(reads(true) > 0, "without the model the import is read again");
+}
+
 /// #22473: a profile says which feature and which part of a STEP file each span was for. The
 /// inserted part's feature span names the feature; the spans run on worker threads for it name
 /// the item of the file they read.
