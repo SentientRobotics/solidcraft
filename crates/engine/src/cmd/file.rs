@@ -7126,8 +7126,8 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// A model cache the desktop app wrote never has the browser build's fingerprints, which hash
     /// the platform's integer widths. The leading import of a cache read for exactly its document
-    /// is taken whatever its fingerprint; a feature after it, or a cache not checked against its
-    /// document, is not.
+    /// is taken, and the features after it evaluated, whatever their fingerprints; a cache not
+    /// checked against its document needs matching ones.
     #[test]
     fn a_leading_import_of_a_cache_read_for_its_document_is_taken_whatever_its_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
@@ -7153,7 +7153,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let model = solidcraft_doc::Model::adopt(&s.doc, &other_platform(checked(), 0)).expect("the import is taken");
         let saved_ms = saved.records["features"][0]["ms"].as_f64().unwrap();
         assert_eq!(model.results[0].ms.to_bits(), saved_ms.to_bits(), "as it was saved, not evaluated again");
-        assert!(solidcraft_doc::Model::adopt(&s.doc, &other_platform(checked(), 1)).is_err(), "never a feature after it");
+        let model = solidcraft_doc::Model::adopt(&s.doc, &other_platform(other_platform(checked(), 0), 1)).expect("nor a feature after it");
+        assert_eq!(model.results[0].ms.to_bits(), saved_ms.to_bits(), "the import is still the saved one");
         let unchecked = saved.leading_imports(&s.doc).unwrap();
         assert!(solidcraft_doc::Model::adopt(&s.doc, &other_platform(unchecked, 0)).is_err(), "never from a cache not checked against its document");
     }

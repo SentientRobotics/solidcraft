@@ -1433,8 +1433,8 @@ impl SavedModel {
     /// digest is the digest of `doc`'s bytes. The fingerprints of those imports are this build's
     /// when [`Model::adopt`] takes them: a fingerprint hashes the platform's own integer widths,
     /// so a cache the desktop app wrote never matches the browser build's (wasm32) fingerprints
-    /// even for the same document. Every feature after them is fingerprinted and evaluated as
-    /// for [`Self::leading_imports`]. Only for a document checked by its digest.
+    /// even for the same document. Every feature after them keeps no state and is evaluated by
+    /// this build, whatever its saved fingerprint. Only for a document checked by its digest.
     pub fn leading_imports_of_its_document(&self, doc: &Document) -> Option<SavedModel> {
         let mut taken = self.leading_imports(doc)?;
         let lead = taken.records.get("features").and_then(Json::as_array)?.iter().take_while(|r| r.get("state").is_some()).count();
@@ -1847,7 +1847,8 @@ impl Model {
             } else {
                 saved
             };
-            let taken_import = exact && i < taken_imports && matches!(f.kind, FeatureKind::Import { .. });
+            let taken_import = taken_imports > 0
+                && ((exact && i < taken_imports && matches!(f.kind, FeatureKind::Import { .. })) || (i >= taken_imports && r.get("state").is_none()));
             if r.get("id").and_then(Json::as_u64) != Some(f.id) || (saved != prev && !taken_import) {
                 return Err(bad("saved model: the document changed"));
             }
