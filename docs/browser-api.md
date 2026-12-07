@@ -108,6 +108,10 @@ app.host({
 - Every method may answer at once or with a promise. A missing method, or a call before
   `host()`, shows a message in the app and opens or saves nothing. `app.host(null)` takes the
   files away again; calling `host` again replaces the provider (and, with `recent`, the list).
+- `app.open(path)` opens the page's file `path` as Open opens a chosen file: the app reads it
+  with `read` and opens it (a design, or a CAD, mesh or KiCad file it imports). The promise is
+  `true` once the file is read and its open has begun, `false` when `read` answers `null`, and
+  rejects for a name the page's files can't have or a failed read.
 - New starts an unsaved design in the app, which the page sees through `saveAs` and `write` when it
   is saved. Settings are not kept between visits: the page can set them with `ui.prefs`.
 

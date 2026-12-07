@@ -72,6 +72,8 @@ mod web {
         provider: RefCell<Option<Object>>,
         /// Designs read from the page for a recent entry: open them.
         opened: RefCell<Vec<String>>,
+        /// Files the page asked the app to open (`solidcraft.open`): open them as Open does.
+        chosen: RefCell<Vec<String>>,
         /// Recent designs the page no longer has.
         gone: RefCell<Vec<String>>,
         /// The page's own list of recent designs, when it gave one.
@@ -85,6 +87,7 @@ mod web {
             Rc::new(Self {
                 provider: RefCell::default(),
                 opened: RefCell::default(),
+                chosen: RefCell::default(),
                 gone: RefCell::default(),
                 recent: RefCell::default(),
                 messages: RefCell::default(),
@@ -117,6 +120,9 @@ mod web {
         let connecting = host.clone();
         let connect = Closure::<dyn Fn(JsValue)>::new(move |provider: JsValue| connecting.connect(&provider)).into_js_value();
         Reflect::set(&api, &"host".into(), &connect)?;
+        let opening = host.clone();
+        let open = Closure::<dyn Fn(JsValue) -> Promise>::new(move |key: JsValue| open_file(&opening, key.as_string())).into_js_value();
+        Reflect::set(&api, &"open".into(), &open)?;
         Ok(())
     }
 
@@ -281,19 +287,43 @@ mod web {
         }
     }
 
+    /// The page's file `key`, read from the page; `None` when it has no such file.
+    async fn read(host: &Host, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let answer = call(host, "read", &object(&[("path", key.into())])).await?;
+        if answer.is_null() || answer.is_undefined() {
+            return Ok(None);
+        }
+        bytes(answer).await.map(Some)
+    }
+
+    /// `solidcraft.open(key)`: the page's file `key` (a design, a CAD or mesh file, a KiCad board)
+    /// read from the page and opened as Open opens a chosen file. The promise is `true` once the
+    /// file is read and its open has begun, `false` when the page has no such file.
+    fn open_file(host: &Rc<Host>, key: Option<String>) -> Promise {
+        let Some((key, path)) = key.and_then(|key| path(&key).map(|path| (key, path))) else {
+            return Promise::reject(&JsValue::from_str("solidcraft.open: not a name the page's files can have"));
+        };
+        let host = host.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            match read(&host, &key).await {
+                Ok(Some(data)) => {
+                    vfs::insert(&path, data);
+                    host.chosen.borrow_mut().push(path);
+                    host.ctx.request_repaint();
+                    Ok(JsValue::TRUE)
+                }
+                Ok(None) => Ok(JsValue::FALSE),
+                Err(e) => Err(JsValue::from_str(&format!("{key}: {e}"))),
+            }
+        })
+    }
+
     /// A recent design that is not in memory: read it from the page, then open it.
     fn restore(host: &Rc<Host>, path: &str) {
         let Some(key) = key(path).map(str::to_string) else { return };
         let (host, path) = (host.clone(), path.to_string());
         spawn_local(async move {
-            let read = async {
-                let answer = call(&host, "read", &object(&[("path", key.as_str().into())])).await?;
-                if answer.is_null() || answer.is_undefined() {
-                    return Ok(None);
-                }
-                bytes(answer).await.map(Some)
-            };
-            match read.await {
+            match read(&host, &key).await {
                 Ok(Some(data)) => {
                     vfs::insert(&path, data);
                     host.opened.borrow_mut().push(path);
@@ -314,6 +344,10 @@ mod web {
         let opened: Vec<_> = host.opened.borrow_mut().drain(..).collect();
         for path in opened {
             app.open_path_async(&path);
+        }
+        let chosen: Vec<_> = host.chosen.borrow_mut().drain(..).collect();
+        for path in chosen {
+            app.open_chosen_file(&path);
         }
         for path in host.gone.borrow_mut().drain(..) {
             app.home.recent.retain(|r| *r != path);
