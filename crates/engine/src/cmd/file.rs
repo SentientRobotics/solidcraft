@@ -7124,6 +7124,40 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(taken.is_none_or(|taken| solidcraft_doc::Model::adopt(&edited.doc, &taken).is_err()), "never for an edited import");
     }
 
+    /// A model cache the desktop app wrote never has the browser build's fingerprints, which hash
+    /// the platform's integer widths. The leading import of a cache read for exactly its document
+    /// is taken whatever its fingerprint; a feature after it, or a cache not checked against its
+    /// document, is not.
+    #[test]
+    fn a_leading_import_of_a_cache_read_for_its_document_is_taken_whatever_its_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        part.execute("file.export", &json!({"path": step})).unwrap();
+        let mut s = Session::default();
+        s.execute("file.insert_step", &json!({"path": step, "link": false})).unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 4, "height": 50, "operation": "new_body"})).unwrap();
+        for (_, checks) in s.model.running_import_checks() {
+            checks.wait();
+        }
+        s.settle_import_checks();
+        let (saved, _) = saved_geometry_now(&s, &s.doc).expect("a model to save");
+        let other_platform = |mut model: solidcraft_doc::SavedModel, feature: usize| {
+            let record = &mut model.records["features"][feature]["fingerprint"];
+            let fingerprint = u64::from_str_radix(record.as_str().unwrap(), 16).unwrap();
+            *record = json!(format!("{:x}", fingerprint ^ 1));
+            model
+        };
+        let checked = || saved.leading_imports_of_its_document(&s.doc).expect("the import leads the timeline");
+        let model = solidcraft_doc::Model::adopt(&s.doc, &other_platform(checked(), 0)).expect("the import is taken");
+        let saved_ms = saved.records["features"][0]["ms"].as_f64().unwrap();
+        assert_eq!(model.results[0].ms.to_bits(), saved_ms.to_bits(), "as it was saved, not evaluated again");
+        assert!(solidcraft_doc::Model::adopt(&s.doc, &other_platform(checked(), 1)).is_err(), "never a feature after it");
+        let unchecked = saved.leading_imports(&s.doc).unwrap();
+        assert!(solidcraft_doc::Model::adopt(&s.doc, &other_platform(unchecked, 0)).is_err(), "never from a cache not checked against its document");
+    }
+
     /// A design file whose model cache another build computed (an earlier version, or the same
     /// one on another platform) is evaluated again by `doc.open`, as before; the caller that asked
     /// is first given the design as that cache has it, view only: nothing that would change, save

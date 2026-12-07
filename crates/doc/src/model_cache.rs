@@ -29,6 +29,8 @@ const MAX_HELD: usize = 50_000_000;
 /// the edges it picked: 122,701 characters in one design, whose saved model was refused, so it
 /// evaluated again on every open (#8541).
 const MAX_TEXT: usize = 1 << 24;
+/// How many imports lead a model taken with [`SavedModel::leading_imports_of_its_document`].
+const TAKEN_IMPORTS: &str = "taken_imports";
 
 /// Whether two tap markings are the same to the bit: then they write the same record. (`==` takes
 /// 0.0 and -0.0 for the same number, whose records differ.) Every field is named, so a new one
@@ -1427,6 +1429,19 @@ impl SavedModel {
         Some(SavedModel { records, bodies: self.bodies.clone() })
     }
 
+    /// [`Self::leading_imports`] of a model cache read for exactly `doc`: its file's document
+    /// digest is the digest of `doc`'s bytes. The fingerprints of those imports are this build's
+    /// when [`Model::adopt`] takes them: a fingerprint hashes the platform's own integer widths,
+    /// so a cache the desktop app wrote never matches the browser build's (wasm32) fingerprints
+    /// even for the same document. Every feature after them is fingerprinted and evaluated as
+    /// for [`Self::leading_imports`]. Only for a document checked by its digest.
+    pub fn leading_imports_of_its_document(&self, doc: &Document) -> Option<SavedModel> {
+        let mut taken = self.leading_imports(doc)?;
+        let lead = taken.records.get("features").and_then(Json::as_array)?.iter().take_while(|r| r.get("state").is_some()).count();
+        taken.records.as_object_mut()?.insert(TAKEN_IMPORTS.into(), Json::from(lead));
+        Some(taken)
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {
@@ -1769,6 +1784,7 @@ impl Model {
         let text =
             |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(|| bad("saved model: text"));
         let features = records.get("features").and_then(Json::as_array).ok_or_else(|| bad("saved model: features"))?;
+        let taken_imports = records.get(TAKEN_IMPORTS).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         let validation =
             records.get("validation").and_then(Json::as_str).and_then(kernel::Validation::parse).ok_or_else(|| bad("saved model: validation"))?;
         if features.len() != doc.features.len() {
@@ -1831,7 +1847,8 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
+            let taken_import = exact && i < taken_imports && matches!(f.kind, FeatureKind::Import { .. });
+            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (saved != prev && !taken_import) {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;

@@ -1428,7 +1428,7 @@ fn imports_of(doc: &Document, stale: &solidcraft_doc::SavedModel) -> Option<soli
     if solidcraft_geom::env::var_os("NO_STALE_IMPORTS").is_some() {
         return None;
     }
-    let taken = stale.leading_imports(doc)?;
+    let taken = stale.leading_imports_of_its_document(doc)?;
     log::info!("the imports that lead the timeline are taken from the model another build saved");
     Some(taken)
 }
