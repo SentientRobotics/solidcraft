@@ -1087,6 +1087,7 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     }
 
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
+    #[cfg(test)]
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
         match self.cache_before_document()? {
             (model, CacheStanding::Current) => Some(model),
@@ -1305,14 +1306,20 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
     if is_container_source(&mut source)? {
         let mut reader = DesignContainerReader::new(source)?;
         // A design with its model opens without a picture first: the model is the session.
-        let model = reader.geometry_before_document();
+        let cache = reader.cache_before_document();
         if let Some(notify) = notify
-            && model.is_none()
+            && !matches!(cache, Some((_, CacheStanding::Current)))
             && let Ok(preview) = read_preview(&mut reader.reader)
         {
             notify(preview);
         }
-        Ok((reader.read_document()?, model))
+        let doc = reader.read_document()?;
+        let model = match cache {
+            Some((model, CacheStanding::Current)) => Some(model),
+            Some((stale, CacheStanding::Stale)) => imports_of(&doc, &stale),
+            None => None,
+        };
+        Ok((doc, model))
     } else {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
@@ -1327,8 +1334,14 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
 pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut reader = DesignContainerReader::new(Cursor::new(bytes))?;
-    let model = if reader.has_provenance() { None } else { reader.geometry_before_document() };
-    Ok((reader.read_document()?, model))
+    let cache = if reader.has_provenance() { None } else { reader.cache_before_document() };
+    let doc = reader.read_document()?;
+    let model = match cache {
+        Some((model, CacheStanding::Current)) => Some(model),
+        Some((stale, CacheStanding::Stale)) => imports_of(&doc, &stale),
+        None => None,
+    };
+    Ok((doc, model))
 }
 
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
@@ -1406,6 +1419,20 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
     Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
 }
 
+/// What an open takes of the model cache another build wrote for exactly `doc` (`stale`): the
+/// bodies of the imports that lead its timeline ([`solidcraft_doc::SavedModel::leading_imports`]),
+/// so a design made from a large STEP file opens without reading that file into bodies again.
+/// Every feature after them is evaluated by this build. `SOLIDCRAFT_NO_STALE_IMPORTS` set takes
+/// nothing: the design is evaluated from its timeline, as it was before.
+fn imports_of(doc: &Document, stale: &solidcraft_doc::SavedModel) -> Option<solidcraft_doc::SavedModel> {
+    if solidcraft_geom::env::var_os("NO_STALE_IMPORTS").is_some() {
+        return None;
+    }
+    let taken = stale.leading_imports(doc)?;
+    log::info!("the imports that lead the timeline are taken from the model another build saved");
+    Some(taken)
+}
+
 /// [`read_design_file`] for opening a design: the document, model, signature presence,
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
@@ -1445,6 +1472,7 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
     let doc = reader.read_document()?;
+    let model = model.or_else(|| stale.as_ref().and_then(|stale| imports_of(&doc, stale)));
     // Read the same open file, after notifying the caller of its preview. The container
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]

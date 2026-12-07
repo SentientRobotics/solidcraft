@@ -1397,6 +1397,36 @@ impl SavedModel {
         Ok(bodies)
     }
 
+    /// This model with the states of the imports that lead `doc`'s timeline and no other: what an
+    /// open takes of a model another build computed (a stale model cache). Reading a STEP file
+    /// into bodies is by far the slowest part of opening a design made from one (minutes for a
+    /// large assembly, and more memory than a browser has), and its result is the file's
+    /// geometry in the exact encoding, not a shape this build's features computed: those bodies
+    /// are taken as saved, and [`Model::adopt`] evaluates every feature after them again, as for
+    /// a file that kept fewer states ([`Self::thinned`]). `None` when the timeline does not start
+    /// with an import whose state the model keeps: the design is evaluated as before.
+    pub fn leading_imports(&self, doc: &Document) -> Option<SavedModel> {
+        let features = self.records.get("features").and_then(Json::as_array).filter(|l| l.len() == doc.features.len())?;
+        let kept = |r: &Json| {
+            r.get("state").is_some()
+                && r.get("skipped").and_then(Json::as_bool) == Some(false)
+                && r.get("errored").and_then(Json::as_bool) != Some(true)
+        };
+        let lead =
+            doc.features.iter().zip(features).take_while(|(f, r)| matches!(f.kind, FeatureKind::Import { .. }) && !f.suppressed && kept(r)).count();
+        if lead == 0 {
+            return None;
+        }
+        let mut records = self.records.clone();
+        for r in records.get_mut("features").and_then(Json::as_array_mut)?.iter_mut().skip(lead) {
+            if let Some(record) = r.as_object_mut() {
+                record.remove("state");
+                record.remove("lost_projections");
+            }
+        }
+        Some(SavedModel { records, bodies: self.bodies.clone() })
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {

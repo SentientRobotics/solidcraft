@@ -7034,6 +7034,65 @@ Shape { geometry Box { size 2 2 2 } }",
         );
     }
 
+    /// A design that starts with a STEP import, saved by another build (an earlier version, or the
+    /// same one on another platform, as the desktop app's files are to the browser app): the open
+    /// takes the import's bodies from the model the file kept and evaluates only the features
+    /// after it, so a large STEP file is not read into bodies again. A signed design, and one
+    /// whose timeline starts with a feature this build computes, is evaluated as before.
+    #[test]
+    fn a_stale_model_cache_gives_the_leading_imports_and_the_rest_is_evaluated() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("part.step");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        part.execute("file.export", &json!({"path": step})).unwrap();
+        let mut s = Session::default();
+        s.execute("file.insert_step", &json!({"path": step, "link": false})).unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 4, "height": 50, "operation": "new_body"})).unwrap();
+        assert!(matches!(s.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { .. }));
+        let path = dir.path().join("imported.sc");
+        s.execute("file.save", &json!({"path": path})).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name == "cache/model.json" {
+                let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.finish().unwrap();
+        std::fs::write(&path, out.into_inner()).unwrap();
+        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        assert!(file.stale.is_some(), "the cache is another build's");
+        let taken = file.model.expect("the leading import is taken from it");
+        let records = taken.records["features"].as_array().unwrap();
+        assert!(records[0].get("state").is_some(), "the import keeps its state");
+        assert!(records[1].get("state").is_none(), "the feature after it keeps none: it is evaluated");
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let saved_ms = records[0]["ms"].as_f64().unwrap();
+        assert_eq!(opened.model.results[0].ms.to_bits(), saved_ms.to_bits(), "the import is the saved result, not evaluated again");
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+        assert!(!opened.provisional && !opened.read_only);
+        let shape = |s: &mut Session| {
+            let state = s.world_state().unwrap();
+            state.bodies.iter().map(|b| (b.name.to_string(), b.body.face_count(), b.body.edge_count())).collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&mut opened), shape(&mut s), "the design opens as it was saved");
+        opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        assert!(opened.model.is_current(&opened.doc), "and is edited as any design");
+    }
+
     /// A design file whose model cache another build computed (an earlier version, or the same
     /// one on another platform) is evaluated again by `doc.open`, as before; the caller that asked
     /// is first given the design as that cache has it, view only: nothing that would change, save
