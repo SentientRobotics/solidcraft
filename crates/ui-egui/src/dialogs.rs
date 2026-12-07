@@ -5809,7 +5809,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                     let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
                     fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
-                fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                if !app.embed_app {
+                    fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                }
             }
             let rect = render_region(ui, fields);
             if copy {

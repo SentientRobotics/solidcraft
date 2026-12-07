@@ -5,7 +5,8 @@
 //!
 //! The title bar's pills follow two preferences (Preferences › General › Community, both on by
 //! default). The small × inside a pill turns its preference off. The Help menu, About and the start
-//! page keep their links whatever those preferences say.
+//! page keep their links whatever those preferences say. A host page that embeds the whole app
+//! ([`SolveApp::embed_app`]) shows none of them: [`offered`] is empty there.
 
 use crate::SolveApp;
 use crate::prefs::Prefs;
@@ -91,9 +92,14 @@ pub fn run(ctx: &egui::Context, id: &str) -> bool {
     by_id(id).map(|l| open(ctx, l.url)).is_some()
 }
 
+/// The links this app shows anywhere: all of them, or none in a host page's full-app embed.
+pub fn offered(app: &SolveApp) -> &'static [Link] {
+    if app.embed_app { &[] } else { LINKS }
+}
+
 /// The links whose title bar pill is on.
 pub fn title_bar(app: &SolveApp) -> impl Iterator<Item = &'static Link> + '_ {
-    LINKS.iter().filter(|l| (l.shown)(&app.preferences))
+    offered(app).iter().filter(|l| (l.shown)(&app.preferences))
 }
 
 /// The title bar's pills, left to right; `wide` gives the named ones their name.

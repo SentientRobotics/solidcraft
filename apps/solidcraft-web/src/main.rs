@@ -4,7 +4,8 @@
 //! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
-//! host page (no application bar or start page; nothing kept in the browser; #8517).
+//! host page (no application bar or start page; nothing kept in the browser; #8517), and
+//! `?embed=app` runs the whole app in a host page that keeps the files (`host.rs`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -21,6 +22,8 @@ mod easyprint;
 mod files;
 #[cfg(target_arch = "wasm32")]
 mod form_check_worker;
+#[cfg(any(target_arch = "wasm32", test))]
+mod host;
 #[cfg(target_arch = "wasm32")]
 mod install;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -68,6 +71,8 @@ struct Launch {
     embed: bool,
     /// `?embed=editor` (#8517): an editing embed in a host page that keeps the files itself.
     editor: bool,
+    /// `?embed=app` (#8517): the whole app in a host page that keeps the files itself (`host.rs`).
+    app: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -79,18 +84,20 @@ impl Launch {
             match key.as_ref() {
                 "open" if launch.open.is_none() => launch.open = Some(value.into_owned()),
                 "embed" if value == "editor" => launch.editor = true,
+                "embed" if value == "app" => launch.app = true,
                 "embed" => embed = true,
                 _ => {}
             }
         }
-        launch.embed = embed && launch.open.is_some() && !launch.editor;
+        launch.app &= !launch.editor;
+        launch.embed = embed && launch.open.is_some() && !launch.editor && !launch.app;
         launch
     }
 
     /// The browser's own storage (designs, autosave, recovery, preferences) is used: not when
     /// embedded, where the host keeps what is kept.
     fn persists(&self) -> bool {
-        !self.embed && !self.editor
+        !self.embed && !self.editor && !self.app
     }
 
     fn full_app_url(&self, mut url: url::Url) -> String {
@@ -510,6 +517,8 @@ mod web {
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
         files: Rc<Files>,
+        /// `?embed=app`: the host page's files.
+        host: Option<Rc<crate::host::Host>>,
         /// When the last autosave attempt was made (seconds).
         autosaved_at: f64,
         autosaved: Option<AutosaveRevision>,
@@ -1518,6 +1527,9 @@ mod web {
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
+            if let Some(host) = &self.host {
+                crate::host::tick(host, &mut self.app);
+            }
             self.store_view_memory();
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
@@ -1699,7 +1711,11 @@ mod web {
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
-                        let mut services = if !launch.persists() { Services::default() } else { Services {
+                        // The whole app in a host page: the page answers every file service.
+                        let host = launch.app.then(|| crate::host::Host::new(&cc.egui_ctx));
+                        let mut services = if let Some(host) = &host {
+                            crate::host::services(host)
+                        } else if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
@@ -1760,6 +1776,7 @@ mod web {
                             .with_browser_form_check(form_check_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
+                        app.embed_app = launch.app;
                         // Listening before reading: settings another tab writes from now on are
                         // newer than those read here.
                         let other_tab_prefs = PrefsInbox::default();
@@ -1807,6 +1824,9 @@ mod web {
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
+                        if let Some(host) = &host {
+                            crate::host::expose(host).map_err(|e| format!("SolidCraft host files: {e:?}"))?;
+                        }
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
                         let full_url = window.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
@@ -1818,6 +1838,7 @@ mod web {
                             api,
                             form_check_worker,
                             files,
+                            host,
                             autosaved_at: f64::NEG_INFINITY,
                             autosaved: None,
                             autosave_pending: None,
@@ -1930,6 +1951,17 @@ mod tests {
         let viewer = Launch::parse("?embed=viewer&open=https://example.org/a.sc");
         assert!(viewer.embed && !viewer.editor, "any other value is the viewer embed, as before");
         assert!(!Launch::parse("?other=editor").editor);
+    }
+
+    #[test]
+    fn embed_app_is_the_whole_app_with_the_files_kept_by_the_host() {
+        let app = Launch::parse("?embed=app&webgl");
+        assert!(app.app && !app.editor && !app.embed && !app.persists());
+        let linked = Launch::parse("?embed=app&open=https://example.org/a.sc");
+        assert!(linked.app && !linked.embed && linked.open.is_some(), "a linked design opens in the full app, not the viewer");
+        let both = Launch::parse("?embed=editor&embed=app");
+        assert!(both.editor && !both.app, "the editing embed wins");
+        assert!(!Launch::parse("?other=app").app && Launch::parse("?other=app").persists());
     }
 
     #[test]

@@ -1,0 +1,14 @@
+{
+  "en": {
+    "web.host_cannot": "The page around SolidCraft does not offer {method} for its files.",
+    "web.host_gone": "the page no longer has this file",
+    "web.host_not_connected": "The page around SolidCraft has not connected its files yet.",
+    "web.host_save_as": "this page keeps designs in its own files; use Save As to choose one"
+  },
+  "de": {
+    "web.host_cannot": "Die Seite um SolidCraft bietet für ihre Dateien kein {method} an.",
+    "web.host_gone": "die Seite hat diese Datei nicht mehr",
+    "web.host_not_connected": "Die Seite um SolidCraft hat ihre Dateien noch nicht verbunden.",
+    "web.host_save_as": "diese Seite speichert Konstruktionen in ihren eigenen Dateien; wählen Sie eine mit Speichern unter"
+  }
+}

@@ -61,6 +61,56 @@ await app.request("document.import", {text: kept.text, name: "Bracket"});
 The 16 MiB limit on parameters applies to `document.import`'s `text`. A design that links other
 design files keeps those links as paths; the files themselves are not in `text`.
 
+### The whole app, with the host's files
+
+`?embed=app` runs the whole app in the host page: the application bar, the start page, the File
+menu and its shortcuts, Preferences and Help, as in a tab of its own. Nothing is kept in the
+browser, and the Donate and Discord links, Report a bug and the usage statistics notice are not
+shown: they belong to the standalone app. The page gives the app its files with
+`solidcraft.host(provider)`. Open, Import, Save, Save As, Export and the recent designs then go
+to the page instead of the browser's storage, file dialogs and downloads:
+
+```js
+const app = frame.contentWindow.solidcraft;
+app.host({
+  recent: ["cad/Bracket.sc"],                 // optional: the start page's recent designs
+  async open({extensions, kinds}) {           // Open and Import
+    return {path: "cad/Bracket.sc", data: bytes}; // or null: cancelled
+  },
+  async read({path}) {                        // a recent design: its bytes, or null if gone
+    return bytes;
+  },
+  async saveAs({name, extensions, design}) {  // Save As, Save of a new design, and Export
+    return "cad/Bracket.sc";                  // or null: cancelled
+  },
+  async write({path, name, data, design}) {   // keep the file; throw to report a failure
+    await store(path, data);
+  },
+});
+```
+
+- A `path` is the page's own name for a file: a relative path of named parts separated by `/`,
+  such as `cad/Bracket.sc`. The app shows it as the file's name and gives it back unchanged. It
+  has no empty, `.` or `..` parts, backslashes or control characters, and at most 4096 bytes.
+- `open` gets the extensions the command reads (`[".sc", ".step", …]`) and, for Import and other
+  commands that ask for one kind of file, `kinds`, each `{label, extensions}`. It answers the file
+  it picked: its `path` and its `data`.
+- `saveAs` gets a suggested file `name` (`Bracket.sc`, `Bracket.step`), the `extensions` the
+  command writes and whether it is a `design` (a design or drawing file) or an export. It answers
+  the `path` to write to.
+- `write` gets the file to keep: its `path`, its file `name`, its `data` as a `Uint8Array` and
+  whether it is a `design`. A design counts as saved once the promise resolves; when it rejects,
+  the app shows the error and the design stays unsaved. An export is handed over after its command
+  has written it.
+- `read` gives the data of a recent design the app no longer holds; `null` drops it from the list.
+- File data may be a `Uint8Array`, an `ArrayBuffer`, a `Blob` or a string (UTF-8 text), at most
+  1 GiB.
+- Every method may answer at once or with a promise. A missing method, or a call before
+  `host()`, shows a message in the app and opens or saves nothing. `app.host(null)` takes the
+  files away again; calling `host` again replaces the provider (and, with `recent`, the list).
+- New starts an unsaved design in the app, which the page sees through `saveAs` and `write` when it
+  is saved. Settings are not kept between visits: the page can set them with `ui.prefs`.
+
 ## Verify a browser build
 
 Build the app with `trunk build` in `apps/solidcraft-web`, then run from the repository root:

@@ -744,6 +744,10 @@ pub fn begin(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::D
 /// The organization's policy turns problem reports off (`AllowProblemReports` = 0): no report
 /// opens, to the ticket server or GitHub, and the status bar says where the details are instead.
 pub(crate) fn refused(app: &mut SolveApp) -> bool {
+    // A host page that embeds the whole app takes its own reports.
+    if app.embed_app {
+        return true;
+    }
     if app.policy.allows("problem_reports") {
         return false;
     }
@@ -754,7 +758,7 @@ pub(crate) fn refused(app: &mut SolveApp) -> bool {
 /// An error toast offers Report… only where a report can open: tickets work here, and the
 /// organization's policy hasn't turned problem reports off.
 pub fn toast_offers_report(app: &SolveApp) -> bool {
-    app.policy.allows("problem_reports") && ticket::enabled(app)
+    !app.embed_app && app.policy.allows("problem_reports") && ticket::enabled(app)
 }
 
 /// Reopening must not replace the reviewed context or the typing waiting for its screenshot.

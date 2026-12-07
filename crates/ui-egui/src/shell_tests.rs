@@ -1702,6 +1702,32 @@ fn embed_editor_keeps_the_ribbon_and_leaves_files_to_the_host() {
     assert!(h.app.session.doc.features.is_empty(), "Ctrl+Z undoes in the embed too");
 }
 
+#[test]
+fn embed_app_keeps_the_whole_app_without_the_standalone_links_and_reports() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.app.home.show(h.app.session.revision);
+    h.settle();
+    assert!(rect_of("home:discord").is_some() && rect_of("home:kofi").is_some(), "the standalone start page lists the links");
+    h.app.home.open = false;
+    h.settle();
+    assert!(rect_of("titlebar:report").is_some() && rect_of("titlebar:discord").is_some() && rect_of("titlebar:kofi").is_some());
+    h.app.embed_app = true;
+    h.settle();
+    assert!(rect_of("appbar:home").is_some() && rect_of("appbar:file").is_some(), "the host shows the application bar");
+    assert!(rect_of("titlebar:report").is_none() && rect_of("titlebar:discord").is_none() && rect_of("titlebar:kofi").is_none());
+    assert!(crate::links::offered(&h.app).is_empty() && !crate::help::available(&h.app, "report"));
+    assert!(!crate::issue_report::toast_offers_report(&h.app));
+    let ctx = h.ctx.clone();
+    crate::issue_report::begin(&mut h.app, &ctx, None, Some("Fillet failed"));
+    assert!(h.app.issue_report.draft.is_none(), "the host takes its own reports");
+    h.app.home.show(h.app.session.revision);
+    h.settle();
+    assert!(h.app.home.open, "the start page stays: New, Open and the recent designs");
+    assert!(rect_of("home:open").is_some() && rect_of("home:discord").is_none() && rect_of("home:kofi").is_none());
+    assert!(rect_of("home:about").is_some(), "About stays");
+}
+
 /// A design with a finished sketch nothing uses yet, so Extrude opens ready for OK.
 fn sketched(h: &mut Harness) {
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();

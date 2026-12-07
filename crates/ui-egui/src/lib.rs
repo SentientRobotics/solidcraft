@@ -887,6 +887,11 @@ pub struct SolveApp {
     /// ribbon, browser, timeline and properties stay, and the host reads and replaces the
     /// design through `document.export` / `document.import`.
     pub embed_editor: bool,
+    /// Full-app embed (#8517): the whole app, application bar, start page and File menu included,
+    /// in a host page that keeps the files (the browser build's `?embed=app`). The host's file
+    /// services answer New, Open, Save, Save As, Import and Export; the Donate and Discord links,
+    /// Report a bug and the usage statistics notice belong to the standalone app and are not shown.
+    pub embed_app: bool,
     pub session: Session,
     pub ui: UiState,
     pub(crate) shell: shell::State,
@@ -1635,6 +1640,7 @@ impl SolveApp {
             flat_view: Default::default(),
             embedded: false,
             embed_editor: false,
+            embed_app: false,
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
@@ -6527,7 +6533,7 @@ pub fn command_label(id: &str) -> &str {
 /// Format a file path for user-facing notices and labels.
 ///
 /// Native OS paths are returned unchanged. Browser virtual-filesystem mount
-/// prefixes (`/disk/<id>/...`, `/opfs/...`, `/downloads/...`, `/upload/...`)
+/// prefixes (`/disk/<id>/...`, `/opfs/...`, `/downloads/...`, `/upload/...`, `/host/...`)
 /// are stripped so internal mount tokens never appear in save or export toasts.
 pub fn display_user_path(path: &str) -> &str {
     if let Some(rest) = path.strip_prefix("/disk/")
@@ -6538,7 +6544,7 @@ pub fn display_user_path(path: &str) -> &str {
     {
         return tail;
     }
-    for prefix in ["/opfs/", "/downloads/", "/upload/"] {
+    for prefix in ["/opfs/", "/downloads/", "/upload/", "/host/"] {
         if let Some(tail) = path.strip_prefix(prefix)
             && !tail.is_empty()
             && !tail.starts_with('/')

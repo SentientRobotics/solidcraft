@@ -263,6 +263,18 @@ the page; Ctrl+Z and Ctrl+Y still undo and redo. As with `embed`, nothing is kep
 storage: the page moves the design in and out with the `document.export` and
 `document.import` control methods.
 
+Use `embed=app` for the whole app, application bar, start page and File menu included, in a
+page that keeps the files itself:
+
+```html
+<iframe src="https://docs.solidcraft.io/app/?embed=app"
+        width="1280" height="800" title="SolidCraft"></iframe>
+```
+
+Open, Import, Save, Save As, Export and the recent designs go to the page, which connects its
+files with `solidcraft.host(…)` ([browser command API](https://github.com/tangency-labs/solidcraft/blob/main/docs/browser-api.md)). Nothing is kept
+in browser storage, and the Donate and Discord links and Report a bug are not shown.
+
 ### Self-hosting with Docker
 
 The web app is also a container image, `ghcr.io/tangency-labs/solidcraft-web`, for Linux on x86_64

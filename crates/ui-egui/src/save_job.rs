@@ -1393,6 +1393,7 @@ mod tests {
         assert_eq!(crate::display_user_path("/opfs/Sub Folder/Flute key.sc"), "Sub Folder/Flute key.sc");
         assert_eq!(crate::display_user_path("/downloads/Bracket.step"), "Bracket.step");
         assert_eq!(crate::display_user_path("/upload/Bracket.step"), "Bracket.step");
+        assert_eq!(crate::display_user_path("/host/cad/Bracket.sc"), "cad/Bracket.sc");
         for malformed in [
             "/disk/",
             "/disk/id",
@@ -1403,6 +1404,7 @@ mod tests {
             "/opfs/",
             "/downloads/",
             "/upload/",
+            "/host/",
         ] {
             assert_eq!(crate::display_user_path(malformed), malformed, "{malformed}");
         }

@@ -146,6 +146,12 @@ pub(crate) fn preview(app: &SolveApp, ctx: &egui::Context) -> Layout {
             layout.set_shown(id, true, &defaults(app));
         }
     }
+    // A host page that embeds the whole app has its own links and takes its own reports.
+    if app.embed_app {
+        for id in ["donate", "discord", "report"] {
+            layout.set_shown(id, false, &defaults(app));
+        }
+    }
     layout
 }
 fn spring(ctx: &egui::Context, drag: &Drag) {
