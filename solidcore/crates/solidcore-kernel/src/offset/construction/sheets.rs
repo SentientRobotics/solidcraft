@@ -2138,6 +2138,26 @@ pub(crate) fn offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
+    use crate::geom::certificates::{key_of_content, proved_once, Proof, Rigor};
+    // check-once: a pure function of these numbers (it reads no tolerance), proved once where the
+    // sheet is built and read back by the record's writer and reader and by every later stage
+    // that meets the same numbers, on any kernel sharing the certificates
+    let [(ua, us), (va, vs)] = map;
+    let key = key_of_content(k, Proof::OffsetNet, &[s, g], &[ua, us, va, vs, d]);
+    // (it proves whatever "Certify geometry" says: a fast run's proof serves the certified run)
+    proved_once(k, key, Rigor::Proved, || {
+        prove_offset_net_bound(k, s, g, map, d)
+    })
+}
+
+/// [`offset_net_bound`] proved now.
+fn prove_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
     if !(d.is_finite() && d != 0.0) {
         return Err(invalid("an offset distance is finite and not zero"));
     }
