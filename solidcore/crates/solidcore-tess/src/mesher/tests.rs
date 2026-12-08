@@ -1085,3 +1085,71 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
         );
     }
 }
+
+/// A plane face of one loop, a rectangle `w` by `h` in z = 0, its vertices and edges held at
+/// `tol` (an import's sloppy tolerance, larger than the face).
+fn small_rectangle(w: f64, h: f64, tol: f64) -> brep::Brep {
+    let corners = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+    let mut edges = Vec::new();
+    let mut uses = Vec::new();
+    for i in 0..4u32 {
+        let (a, b) = (i, (i + 1) % 4);
+        let (p, q) = (corners[a as usize], corners[b as usize]);
+        edges.push(brep::Edge {
+            curve: Curve::Line { start: [p[0], p[1], 0.0], end: [q[0], q[1], 0.0] },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [a, b],
+            tolerance: tol,
+            uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position: i, upper: false }],
+        });
+        uses.push(brep::OrientedEdge {
+            edge: i,
+            forward: true,
+            pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![p, q] },
+        });
+    }
+    brep::Brep {
+        version: brep::VERSION,
+        tolerance: tol,
+        regions: vec![brep::Region { shells: vec![0], void: false }],
+        shells: vec![Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![brep::Face {
+            surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+            nurbs: None,
+            domain: [[0.0, w], [0.0, h]],
+            loops: vec![Loop::Edges { edges: uses }],
+        }],
+        edges,
+        vertices: corners.iter().map(|c| brep::Vertex { point: [c[0], c[1], 0.0], tolerance: tol }).collect(),
+    }
+}
+
+/// ENG-38: base.sc's sliver plane faces, 0.1 by 0.15 mm with vertices held at 0.2 mm, at the
+/// coarse display chord. Their diagonal corners lie within the chord and the vertices' tolerance
+/// of each other, and the planner took each for the other ("another vertex of the face within
+/// the tolerance is the same point"): the loop folded to a segment in (u, v), its triangulation
+/// had no triangles ("does not follow the boundary") and the face was filled leniently. Corners
+/// of one loop are never joined: the face is planned strictly, two triangles of its own area.
+#[test]
+fn a_plane_sliver_smaller_than_its_tolerance_keeps_its_corners() {
+    let (w, h) = (0.1, 0.15);
+    let record = small_rectangle(w, h, 0.2);
+    record.validate().unwrap();
+    for chord in [0.25, 1.0] {
+        let (plan, stats) = plan(&record, &crate::MeshTolerance::chord(chord), 0.18).unwrap();
+        assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "chord {chord}: {stats:?}");
+        let (mesh, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+        assert_eq!(mesh.triangles.len(), 2, "chord {chord}");
+        let area: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+                0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs()
+            })
+            .sum();
+        assert!((area - w * h).abs() < 1e-12, "chord {chord}: area {area}");
+    }
+}

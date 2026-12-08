@@ -445,3 +445,19 @@ fn an_edge_hull_is_the_piece_of_curve_it_spans() {
     let b = hull(&path, [1.2, 2.5]);
     assert!(holds(&path, [1.2, 2.5], &b) && b.min.x == 0.0 && b.max.x == 2.0, "{b:?}");
 }
+
+/// ENG-38: a face's display-plan warning is logged once, not once per plan: the same face of the
+/// same shape (planned again at another quality, a copy, a rebuild) is known again, another face
+/// or another kind of warning is not.
+#[test]
+fn a_display_plan_warning_is_logged_once_per_face() {
+    let a = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let c = crate::box_solid(solidcore_record::Vec3::new(5.0, 5.0, 5.0), solidcore_record::Vec3::new(15.0, 15.0, 15.0)).unwrap();
+    assert!(super::first_warning(&a.record, 3, "lenient"));
+    assert!(!super::first_warning(&a.record, 3, "lenient"));
+    assert!(!super::first_warning(&b.record, 3, "lenient"));
+    assert!(super::first_warning(&a.record, 4, "lenient"));
+    assert!(super::first_warning(&a.record, 3, "unmeshed"));
+    assert!(super::first_warning(&c.record, 3, "lenient"));
+}
