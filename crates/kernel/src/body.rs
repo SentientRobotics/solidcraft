@@ -437,6 +437,24 @@ const MEMO_MESHES: usize = 4;
 /// Meshes (or their plans) kept for reuse, by tolerance (see [`remembered`]).
 type Remembered<T = Mesh> = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
 
+/// Whether this is the first display-plan warning of `kind` about face `face` of `record`: the
+/// face is known by its own record and the body's counts of faces, edges and vertices, so a body
+/// planned again (another quality, a copy, a rebuild of the same shape) does not repeat it.
+fn first_warning(record: &Brep, face: usize, kind: &str) -> bool {
+    use std::hash::{Hash as _, Hasher as _};
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (kind, face, record.faces.len(), record.edges.len(), record.vertices.len()).hash(&mut h);
+    format!("{:?}", record.faces.get(face)).hash(&mut h);
+    let key = h.finish();
+    let Ok(mut seen) = SEEN.lock() else { return true };
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() >= 100_000 {
+        seen.clear();
+    }
+    seen.insert(key)
+}
+
 /// The mesh (or plan) at `t` from `kept`, made by `make` and kept (at most [`MEMO_MESHES`]) if
 /// it isn't there. The lock is held while meshing: threads asking for the same mesh wait for it
 /// rather than make it too.
@@ -3072,13 +3090,18 @@ impl Body {
         let size = self.size();
         let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(KernelError::from))?;
         // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
-        // it is reported, never silent.
+        // it is reported, never silent, but once per face, not once per plan: a body is planned at every quality and level of
+        // detail it is drawn at, and its copies and rebuilds plan the same faces again.
         for f in &stats.lenient {
-            log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
+            if first_warning(&self.record, f.face, "lenient") {
+                log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
+            }
         }
         // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
         for f in &stats.unmeshed {
-            log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
+            if first_warning(&self.record, f.face, "unmeshed") {
+                log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
+            }
         }
         Ok(plan)
     }

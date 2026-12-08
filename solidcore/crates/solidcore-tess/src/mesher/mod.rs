@@ -1072,7 +1072,7 @@ fn boundary(
             }
         })
     };
-    let mut placed: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut placed: HashMap<[i64; 3], Vec<(u32, usize)>> = HashMap::new();
     // The vertex pairs an edge of the face joins.
     let joined: std::collections::HashSet<(u32, u32)> = face_edges(face)
         .filter_map(|oe| b.edges.get(oe.edge as usize))
@@ -1083,6 +1083,17 @@ fn boundary(
             )
         })
         .collect();
+    // Each vertex's shortest edge of the face, along its nodes: two vertices are joined below
+    // only nearer than half of both, so a join never folds an edge.
+    let mut shortest: HashMap<u32, f64> = HashMap::new();
+    for oe in face_edges(face) {
+        let (Some(e), Some(n)) = (b.edges.get(oe.edge as usize), nodes.get(oe.edge as usize)) else { continue };
+        let length: f64 = n.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        for v in e.vertices {
+            let l = shortest.entry(v).or_insert(f64::INFINITY);
+            *l = l.min(length);
+        }
+    }
     let vertex_point = |v: u32| {
         b.vertices.get(v as usize).map(|x| {
             (
@@ -1093,7 +1104,7 @@ fn boundary(
     };
     // Each loop's nodes that are another edge's node (see [`edges::snap`]).
     let mut snapped: Vec<Vec<bool>> = Vec::with_capacity(face.loops.len());
-    for l in &face.loops {
+    for (li, l) in face.loops.iter().enumerate() {
         let Loop::Edges { edges } = l else { continue };
         let (mut pts, mut uvs): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
         let mut segs: Vec<(u32, u32)> = Vec::new();
@@ -1187,7 +1198,11 @@ fn boundary(
                         // them two points however near: a step that small), is the same point:
                         // the record's corners a hair apart (a planar boolean's, where a cut-out's
                         // corner touches another loop's corner) are one point of the face, so its
-                        // loops touch there instead of crossing.
+                        // loops touch there instead of crossing. Only another loop's, and only
+                        // nearer than half of either vertex's shortest edge: two corners of one
+                        // loop are its own points however near, and a join as long as an edge
+                        // folds it (a sliver face or a wall thinner than the chord tolerance, its
+                        // corners joined across it, has no area left in (u, v)).
                         let same = vertex_point(v).and_then(|(p, tv)| {
                             let [x, y, z] = key(p);
                             let near = (-1..=1).flat_map(|i| {
@@ -1196,11 +1211,12 @@ fn boundary(
                             });
                             near.filter_map(|c| placed.get(&c))
                                 .flatten()
-                                .filter(|w| **w != v && !joined.contains(&(v.min(**w), v.max(**w))))
-                                .filter_map(|w| {
-                                    let (pw, tw) = vertex_point(*w)?;
+                                .filter(|(w, wl)| *wl != li && *w != v && !joined.contains(&(v.min(*w), v.max(*w))))
+                                .filter_map(|&(w, _)| {
+                                    let (pw, tw) = vertex_point(w)?;
                                     let d = p.dist(pw);
-                                    (d <= tv.max(tw).min(rules.tol)).then_some((d, *w))
+                                    let edge = |x: u32| shortest.get(&x).copied().unwrap_or(f64::INFINITY);
+                                    (d <= tv.max(tw).min(rules.tol) && 2.0 * d < edge(v).min(edge(w))).then_some((d, w))
                                 })
                                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
                                 .and_then(|(_, w)| at_vertex.get(&w).copied())
@@ -1217,7 +1233,7 @@ fn boundary(
                         }
                         at_vertex.insert(v, *q);
                         if let Some((p, _)) = vertex_point(v) {
-                            placed.entry(key(p)).or_default().push(v);
+                            placed.entry(key(p)).or_default().push((v, li));
                         }
                     }
                 }
