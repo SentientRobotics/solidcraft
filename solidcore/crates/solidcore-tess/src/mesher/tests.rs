@@ -1153,3 +1153,50 @@ fn a_plane_sliver_smaller_than_its_tolerance_keeps_its_corners() {
         assert!((area - w * h).abs() < 1e-12, "chord {chord}: area {area}");
     }
 }
+
+/// The strict plans of a frozen imported face (ENG-72) at the display chord and at 4 and 10 times
+/// it: none filled leniently or left out, and each a mesh of its own area.
+fn imported_face_plans_strictly(name: &str) {
+    let (record, size) = (crate::fixtures::fixture(name), crate::fixtures::size_of(name));
+    record.validate().unwrap();
+    for chord in [1e-3, 4e-3, 1e-2].map(|f| f * size) {
+        let t = crate::MeshTolerance { chord, angle: Some(crate::DISPLAY_ANGLE) };
+        let (plan, stats) = plan(&record, &t, size).unwrap();
+        assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "{name}, chord {chord}: {stats:?}");
+        let (mesh, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "{name}, chord {chord}: {refused:?}");
+        let area: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+                let (u, v) = ([b.x - a.x, b.y - a.y, b.z - a.z], [c.x - a.x, c.y - a.y, c.z - a.z]);
+                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+            })
+            .sum();
+        assert!(!mesh.triangles.is_empty() && area > 0.0, "{name}, chord {chord}: area {area}");
+    }
+}
+
+/// ENG-72: a sphere face of an imported body (sparkv3-base.sc, radius 0.75 mm, vertices held at
+/// 0.34 mm) whose loop reaches the pole along a meridian, runs along the collapsed side to a
+/// vertex 0.027 mm from the pole, and leaves it. That edge's pcurve lies on the collapsed side,
+/// so both of its nodes are exactly at the pole in (u, v). Each node was split at the other's
+/// value along the side, the copies swapped, the loop folded back on itself, and its
+/// triangulation did not follow it ("does not follow the boundary"): the face was filled
+/// leniently. Each keeps its own value on the side between them, as the pcurve runs.
+#[test]
+fn an_imported_sphere_face_with_an_edge_along_its_pole_plans_strictly() {
+    imported_face_plans_strictly("imported_sphere_pole_step");
+}
+
+/// ENG-72: a cylinder face of the same body (radius 0.5 mm, vertices held at 0.47 mm) with an
+/// edge 0.19 mm long whose pcurve is one point of (u, v) but for rounding (v = 0 to 2e-27). Two
+/// of its nodes were at one (u, v), the boundary check took them as one point, and the third,
+/// 1e-27 beside them, was a side no triangle could have: the face was filled leniently. Nodes a
+/// hair apart in (u, v) are at one point.
+#[test]
+fn an_imported_cylinder_face_with_an_edge_whose_pcurve_is_a_point_plans_strictly() {
+    imported_face_plans_strictly("imported_cylinder_point_pcurve");
+}

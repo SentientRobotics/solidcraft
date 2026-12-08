@@ -1088,7 +1088,7 @@ fn boundary(
     let mut shortest: HashMap<u32, f64> = HashMap::new();
     for oe in face_edges(face) {
         let (Some(e), Some(n)) = (b.edges.get(oe.edge as usize), nodes.get(oe.edge as usize)) else { continue };
-        let length: f64 = n.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        let length: f64 = n.points.iter().zip(n.points.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
         for v in e.vertices {
             let l = shortest.entry(v).or_insert(f64::INFINITY);
             *l = l.min(length);
@@ -1237,6 +1237,20 @@ fn boundary(
                         }
                     }
                 }
+            }
+            // A node a hair from the one before it in (u, v) (a pcurve that is one point but
+            // for rounding, 1e-27 along: an import's, for an edge within its tolerance of a
+            // point of the face) is at it: the boundary check takes nodes at one (u, v) as one
+            // point of the face, and a step that short has no triangle a triangulation can
+            // give it.
+            let mut before = uvs.last().copied();
+            for q in &mut eq {
+                if let Some(b) = before
+                    && b.iter().zip(q.iter()).all(|(f, x)| (f - x).abs() <= 1e-9 * f.abs().max(x.abs()).max(1.0))
+                {
+                    *q = b;
+                }
+                before = Some(*q);
             }
             end = eq.last().copied();
             ep.pop();
@@ -2281,6 +2295,10 @@ pub(crate) fn polygons(
             // a neighbour exactly at the pole, whose value there is free and says nothing of
             // where the boundary runs. Beside the pole it keeps its own, so the polygon runs
             // along its edge to the pole and does not cross the face to the pole's free value.
+            // Two neighbours both exactly at the pole (an edge whose pcurve runs along the
+            // collapsed side, a hair long in space: an import's) each keep their own value on
+            // the side between them, as the pcurve runs: each taking the other's would swap
+            // them, and the boundary would fold back on itself along the collapsed side.
             let (prev, next) = (
                 luv.get((k + n - 1) % n).copied(),
                 luv.get((k + 1) % n).copied(),
@@ -2290,8 +2308,7 @@ pub(crate) fn polygons(
                 (Some(d), Some(a), Some(b)) => {
                     let mut qa = *q;
                     let mut qb = *q;
-                    let exact = s.pole(*q, d, 0.0);
-                    let free = |n: &[f64; 2]| !exact && s.pole(*n, d, 0.0);
+                    let free = |n: &[f64; 2]| s.pole(*n, d, 0.0);
                     if let Some(x) = qa.get_mut(d).filter(|_| !free(&a)) {
                         *x = comp(&a, d);
                     }
