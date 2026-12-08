@@ -182,6 +182,8 @@ mod tests {
         assert_eq!(links.len(), 1, "{links:?}");
         for link in links {
             assert!(link.contains("data-cargo-profile-release=\"web-release\""), "{link}");
+            // Browsers ignore integrity on the wasm's `preload as="fetch"` and warn; sw.js checks the bytes.
+            assert!(link.contains("data-integrity=\"none\""), "{link}");
         }
 
         let manifest: toml::Table = read("Cargo.toml").parse().unwrap();

@@ -3484,7 +3484,7 @@ impl WindowTitle {
 /// Derive from the live session after UI actions, including tab switches and asynchronous saves.
 /// Embedded applications leave the host's page/window chrome entirely alone.
 pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
-    if app.embedded || app.embed_editor {
+    if app.embedded || app.embed_editor || app.embed_app {
         return;
     }
     // The start page can overlay existing designs; only its untouched launch/last-close
@@ -5319,11 +5319,12 @@ mod tests {
         a.home.open = false;
         let name = a.session.doc.name.clone();
         assert_eq!(title_commands(&mut a), [format!("{name} — SolidCraft")]);
-        for editor in [false, true] {
+        for mode in 0..3 {
             let mut embedded = app();
             embedded.home.open = false;
-            embedded.embedded = !editor;
-            embedded.embed_editor = editor;
+            embedded.embedded = mode == 0;
+            embedded.embed_editor = mode == 1;
+            embedded.embed_app = mode == 2;
             assert!(title_commands(&mut embedded).is_empty(), "the host owns the title");
         }
     }
