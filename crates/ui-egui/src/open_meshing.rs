@@ -28,6 +28,15 @@ const REFRESH: f64 = 0.25;
 /// A remake waits this many times as long as the last scene build took, so remakes take at most
 /// a small share of the window thread.
 const REFRESH_SHARE: f64 = 6.0;
+const FRAME_MESH_MS: f64 = 24.0;
+const FRAME_TRIANGLES: usize = 150_000;
+const FRAME_BODIES: usize = 24;
+
+struct FrameMeshing {
+    pending: std::ops::Range<usize>,
+    repeated: std::collections::HashSet<usize>,
+    last_frame: Option<u64>,
+}
 
 pub(crate) struct Meshing {
     /// The world being meshed (the session's when it started).
@@ -54,6 +63,7 @@ pub(crate) struct Meshing {
     /// What the viewport drew with when it started ([`Caps`]): a viewport that changes (its GPU
     /// pipelines ready after the design opened) meshes again for the new one.
     caps: Caps,
+    frames: Option<FrameMeshing>,
 }
 
 /// What a viewport draws bodies from, which the meshing makes ahead: display plans (`plans`),
@@ -77,22 +87,21 @@ impl Meshing {
     /// placed more than once are drawn from shared vertices (a GPU viewport), made here too, with
     /// the parts' shared edges when the renderer draws instances' edges (`edges`).
     fn start(world: Arc<ModelState>, caps: Caps) -> Meshing {
-        let Caps { plans, shared, edges } = caps;
         let n = world.bodies.len();
         let ready = Arc::new(Mutex::new(Vec::with_capacity(n)));
         let (done, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
-        // The first placement of each part first: the others only move its mesh.
-        let mut seen = std::collections::HashSet::new();
-        let (mut first, mut rest) = (Vec::new(), Vec::new());
-        for (i, b) in world.bodies.iter().enumerate() {
-            if seen.insert(b.definition_name().to_string()) { first.push(i) } else { rest.push(i) }
-        }
-        first.extend(rest);
         let repeated = repeated_parts(&world);
         let parts = crate::viewport::WarmedParts::default();
-        let job = (world.clone(), ready.clone(), done.clone(), stop.clone(), repeated, parts.clone());
-        let spawned = threads()
-            && std::thread::Builder::new()
+        let spawned = threads() && {
+            // The first placement of each part first: the others only move its mesh.
+            let mut seen = std::collections::HashSet::new();
+            let (mut first, mut rest) = (Vec::new(), Vec::new());
+            for (i, b) in world.bodies.iter().enumerate() {
+                if seen.insert(b.definition_name().to_string()) { first.push(i) } else { rest.push(i) }
+            }
+            first.extend(rest);
+            let job = (world.clone(), ready.clone(), done.clone(), stop.clone(), repeated.clone(), parts.clone());
+            std::thread::Builder::new()
                 .name("open-meshing".into())
                 .spawn(move || {
                     let (world, ready, done, stop, repeated, parts) = job;
@@ -101,11 +110,7 @@ impl Meshing {
                             return;
                         }
                         if let Some(b) = world.bodies.get(i) {
-                            let q = solidcraft_engine::doc::display_quality::current();
-                            warm(b, plans, shared, &repeated, q);
-                            if shared && b.placed_definition().is_some_and(|id| repeated.contains(&id)) {
-                                warm_part(b, &parts, edges, q);
-                            }
+                            warm_for_view(b, caps, &repeated, &parts);
                         }
                         if let Ok(mut r) = ready.lock() {
                             r.push(i);
@@ -113,15 +118,9 @@ impl Meshing {
                         done.fetch_add(1, Ordering::Release);
                     });
                 })
-                .is_ok();
-        if !spawned {
-            // No thread (the web build): the viewport meshes as it draws, as before. Every body
-            // is listed ready too, or the picture stays empty with "Loading parts n/n" (#10198).
-            if let Ok(mut r) = ready.lock() {
-                r.extend(0..n);
-            }
-            done.store(n, Ordering::Release);
-        }
+                .is_ok()
+        };
+        let frames = (!spawned).then_some(FrameMeshing { pending: 0..n, repeated, last_frame: None });
         Meshing {
             world,
             ready,
@@ -136,6 +135,31 @@ impl Meshing {
             first_shown: false,
             parts,
             caps,
+            frames,
+        }
+    }
+
+    fn step_frame(&mut self, frame: u64) {
+        let Some(frames) = self.frames.as_mut() else { return };
+        if frames.last_frame == Some(frame) {
+            return;
+        }
+        frames.last_frame = Some(frame);
+        let began = web_time::Instant::now();
+        let mut triangles = 0usize;
+        let mut batch = Vec::new();
+        for i in frames.pending.by_ref().take(FRAME_BODIES) {
+            let Some(body) = self.world.bodies.get(i) else { continue };
+            warm_for_view(body, self.caps, &frames.repeated, &self.parts);
+            triangles = triangles.saturating_add(body.mesh_in_place().0.triangles.len());
+            batch.push(i);
+            if triangles >= FRAME_TRIANGLES || began.elapsed().as_secs_f64() * 1000.0 >= FRAME_MESH_MS {
+                break;
+            }
+        }
+        if let Ok(mut ready) = self.ready.lock() {
+            self.done.fetch_add(batch.len(), Ordering::Release);
+            ready.extend(batch);
         }
     }
 
@@ -207,7 +231,8 @@ pub(crate) fn show(app: &SolveApp, ctx: &egui::Context) {
             Container::show_backing(ui, frame, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(egui::RichText::new(format!("Loading parts {done}/{total}")).color(t.text));
+                    let loading = tr!(app, "operations.meshing");
+                    ui.label(egui::RichText::new(format!("{loading} {done}/{total}")).color(t.text));
                 });
             });
         });
@@ -277,6 +302,9 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         crate::frame_watch::step(app, "home picture");
         return;
     }
+    if let Some(m) = app.open_meshing.as_mut() {
+        m.step_frame(ctx.cumulative_frame_nr());
+    }
     ctx.request_repaint();
 }
 
@@ -331,7 +359,7 @@ pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
     };
     let done = order.len();
     let all = done >= m.world.bodies.len();
-    let wait = REFRESH.max(build_s * REFRESH_SHARE);
+    let wait = if m.frames.is_some() { 0.0 } else { REFRESH.max(build_s * REFRESH_SHARE) };
     if m.shown.as_ref().is_some_and(|(n, _)| *n == done) || (now - m.shown_at < wait && !all) {
         return;
     }
@@ -365,6 +393,14 @@ pub(crate) fn repeated_parts(world: &ModelState) -> std::collections::HashSet<us
         *placements.entry(id).or_default() += 1;
     }
     placements.into_iter().filter(|(_, n)| *n > 1).map(|(id, _)| id).collect()
+}
+
+fn warm_for_view(b: &ModelBody, caps: Caps, repeated: &std::collections::HashSet<usize>, parts: &crate::viewport::WarmedParts) {
+    let quality = solidcraft_engine::doc::display_quality::current();
+    warm(b, caps.plans, caps.shared, repeated, quality);
+    if caps.shared && b.placed_definition().is_some_and(|id| repeated.contains(&id)) {
+        warm_part(b, parts, caps.edges, quality);
+    }
 }
 
 /// Make what the viewport draws `b` from, so its first frames do not make it on the window's
@@ -413,9 +449,11 @@ pub(crate) fn warmed_parts(app: &SolveApp) -> Option<crate::viewport::WarmedPart
     app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&m.world, &session_world(&app.session))).map(|m| m.parts.clone())
 }
 
-/// Whether the meshes may be made on a thread of their own. The web build cannot start one; a
-/// test says no to do the same ([`without_threads`]).
+/// Whether to try making the meshes on a thread of their own.
 fn threads() -> bool {
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
     #[cfg(test)]
     if NO_THREADS.with(std::cell::Cell::get) {
         return false;

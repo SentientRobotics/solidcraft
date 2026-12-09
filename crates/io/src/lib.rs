@@ -33,6 +33,7 @@ pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
 pub use design::DesignPreview;
+pub use design::DesignReadSteps;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;

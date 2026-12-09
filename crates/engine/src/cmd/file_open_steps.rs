@@ -30,6 +30,7 @@ pub struct OpenSteps {
     stop: usize,
     /// The model came from the file and needs no evaluation.
     adopted: bool,
+    prepared_bodies: usize,
     /// Signature and link checks run on the open worker.
     checked: OpenChecks,
     /// What reading the bodies of linked designs said, of a design saved without them.
@@ -49,20 +50,45 @@ impl OpenSteps {
     /// `None` when `p` names a file `doc.open` reads in another way (a CAD, mesh or drawing file,
     /// or a point cloud), or asks for something only those take: run `doc.open` for it.
     pub fn start(p: &Value, validation: solidcraft_kernel::Validation) -> Result<Option<OpenSteps>> {
-        let Some(path) = p.get("path").and_then(Value::as_str) else { return Ok(None) };
+        let Some(path) = Self::supported_path(p) else { return Ok(None) };
+        let verify = bool_(p, "verify").unwrap_or(false);
+        // One reading gives the document, its cache, and the provenance of those bytes.
+        let file = read_design(&mut Session::default(), path, verify)?;
+        Self::from_file(p, validation, path, file).map(Some)
+    }
+
+    fn supported_path(p: &Value) -> Option<&str> {
+        let path = p.get("path").and_then(Value::as_str)?;
         let other = solidcraft_io::is_step_path(path)
             || solidcraft_io::is_mesh_path(path)
             || solidcraft_io::is_point_cloud_path(path)
             || super::super::drawing_import_command(path).is_some()
             || ["body_index", "names", "up"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
-        if other || path.trim().is_empty() || path.len() >= 4096 {
-            return Ok(None);
+        (!other && !path.trim().is_empty() && path.len() < 4096).then_some(path)
+    }
+
+    /// Begin reading the file that a staged browser open will evaluate.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_read(p: &Value) -> Result<Option<solidcraft_io::DesignReadSteps>> {
+        let Some(path) = Self::supported_path(p) else { return Ok(None) };
+        let verify = bool_(p, "verify").unwrap_or(false);
+        solidcraft_io::DesignReadSteps::start(path, verify).map(Some).map_err(|e| super::unreadable_design(path, &e.to_string()))
+    }
+
+    /// Use the completed read for the same open request.
+    #[cfg(target_arch = "wasm32")]
+    pub fn finish_read(p: &Value, validation: solidcraft_kernel::Validation, read: solidcraft_io::Result<solidcraft_io::DesignFile>) -> Result<Self> {
+        let path = Self::supported_path(p).ok_or_else(|| crate::EngineError::Other("invalid path for a staged design open".into()))?;
+        let mut file = read.map_err(|e| super::unreadable_design(path, &e.to_string()))?;
+        if let Some(stem) = super::default_name_for(&file.doc.name, path) {
+            file.doc.name = stem;
         }
+        Self::from_file(p, validation, path, file)
+    }
+
+    fn from_file(p: &Value, validation: solidcraft_kernel::Validation, path: &str, file: solidcraft_io::DesignFile) -> Result<Self> {
         let read_only = bool_(p, "read_only").unwrap_or(false);
         let verify = bool_(p, "verify").unwrap_or(false);
-        // One reading of the file gives the document, the model, whether it is signed, its
-        // provenance records and the signature check, so all describe the same bytes.
-        let file = read_design(&mut Session::default(), path, verify)?;
         let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
@@ -93,7 +119,15 @@ impl OpenSteps {
         let marker = doc.marker;
         let stop = marker.unwrap_or(usize::MAX).min(doc.features.len());
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let adopted = if signed { None } else { Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation) };
+        let cached = saved
+            .as_ref()
+            .filter(|_| !signed && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())
+            .and_then(|saved| Model::adopt_in_steps(&doc, saved).map_err(|e| log::info!("the saved model is not used: {e}")).ok())
+            .filter(|(model, _)| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects());
+        let (model, next, adopted) = match cached {
+            Some((model, next)) => (model, next.unwrap_or(stop), next.is_none()),
+            None => (under(validation), 0, false),
+        };
         let steps = OpenSteps {
             path: path.to_string(),
             read_only,
@@ -101,17 +135,18 @@ impl OpenSteps {
             doc,
             marker,
             visibility,
-            next: if adopted.is_some() { stop } else { 0 },
+            next,
             stop,
-            adopted: adopted.is_some(),
-            model: adopted.unwrap_or_else(|| under(validation)),
+            adopted,
+            prepared_bodies: 0,
+            model,
             checked,
             linked,
             linked_bodies,
             provisional,
             stale,
         };
-        Ok(Some(steps))
+        Ok(steps)
     }
 
     /// The design as the file's model cache from another build has it ([`Session::provisional`]),
@@ -153,12 +188,38 @@ impl OpenSteps {
         }
     }
 
+    /// Cache the reference meshes or exact bounds the next feature's lookups may need. Returning
+    /// false lets the browser draw a frame before it continues the lookups on the same bodies.
+    pub fn prepare_next(&mut self, in_budget: &dyn Fn() -> bool, prepare_bounds: &mut dyn FnMut(&solidcraft_kernel::Body, usize) -> bool) -> bool {
+        let Some(feature) = self.doc.features.get(self.next).filter(|f| !self.done() && !f.suppressed) else { return true };
+        let bounds = matches!(feature.kind, FeatureKind::Hole { .. });
+        let meshes = feature.face_names.iter().any(|name| !name.is_empty());
+        if !bounds && !meshes {
+            return true;
+        }
+        let state = self.model.state();
+        while let Some(body) = state.bodies.get(self.prepared_bodies) {
+            if !in_budget() {
+                return false;
+            }
+            if meshes {
+                let _ = body.mesh();
+            }
+            if bounds && (!in_budget() || !prepare_bounds(&body.body, state.bodies.len())) {
+                return false;
+            }
+            self.prepared_bodies += 1;
+        }
+        true
+    }
+
     /// Evaluate the next feature. False once there is none left.
     pub fn step(&mut self) -> bool {
         if self.done() {
             return false;
         }
         self.next += 1;
+        self.prepared_bodies = 0;
         Arc::make_mut(&mut self.doc).marker = Some(self.next);
         self.model.evaluate(&self.doc);
         !self.done()

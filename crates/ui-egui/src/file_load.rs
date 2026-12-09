@@ -357,6 +357,92 @@ impl Drop for Running {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub type BrowserBoundsOutcome = Result<[u64; 6], String>;
+
+#[cfg(target_arch = "wasm32")]
+pub trait BrowserBoundsHost {
+    fn submit_bounds(
+        &self,
+        request: Vec<u8>,
+        cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+        done: Sender<BrowserBoundsOutcome>,
+        ctx: &egui::Context,
+    ) -> Result<(), String>;
+}
+
+#[cfg(target_arch = "wasm32")]
+struct BoundsJob {
+    reply: Receiver<BrowserBoundsOutcome>,
+    cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for BoundsJob {
+    fn drop(&mut self) {
+        self.cancelled.set(true);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct BoundsPreparation {
+    pending: Option<BoundsJob>,
+    unavailable: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl BoundsPreparation {
+    fn prepare(
+        &mut self,
+        body: &solidcraft_engine::kernel::Body,
+        body_count: usize,
+        host: Option<&dyn BrowserBoundsHost>,
+        ctx: &egui::Context,
+    ) -> bool {
+        if body.has_cached_exact_bounds() || body.is_mesh() {
+            self.pending = None;
+            return true;
+        }
+        if let Some(job) = self.pending.as_ref() {
+            match job.reply.try_recv() {
+                Ok(Ok(bits)) if body.seed_cached_measure_bits(None, Some(bits)) => {
+                    self.pending = None;
+                    return true;
+                }
+                Err(TryRecvError::Empty) => return false,
+                _ => {
+                    log::warn!("browser bounds worker did not return usable bounds");
+                    self.pending = None;
+                    self.unavailable = true;
+                }
+            }
+        }
+        // Keep small opens on the direct path. In a large assembly or on a complex body, a
+        // single spline extremum can take seconds even when the caller yields between bodies.
+        if !self.unavailable
+            && (body_count >= 32 || body.retained_bytes() >= 256 * 1024)
+            && let Some(host) = host
+            && let Ok(request) = solidcraft_engine::kernel::encode_native_body(body)
+        {
+            let (done, reply) = std::sync::mpsc::channel();
+            let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+            match host.submit_bounds(request, cancelled.clone(), done, ctx) {
+                Ok(()) => {
+                    self.pending = Some(BoundsJob { reply, cancelled });
+                    return false;
+                }
+                Err(error) => {
+                    log::warn!("browser bounds worker unavailable: {error}");
+                    self.unavailable = true;
+                }
+            }
+        }
+        let _ = body.exact_bounds();
+        true
+    }
+}
+
 /// A STEP import done a piece per frame, for the web app: it has one thread, which must keep
 /// drawing (and offer Cancel) while a large file comes in. The file is parsed in one frame,
 /// then its solids are converted a few at a time, each frame for about [`STAGED_FRAME_MS`];
@@ -370,6 +456,10 @@ struct Staged {
     reading: Option<solidcraft_engine::kernel::StepReading>,
     /// A design being opened: its features evaluated so far.
     opening: Option<solidcraft_engine::OpenSteps>,
+    #[cfg(target_arch = "wasm32")]
+    design_reader: Option<solidcraft_engine::io::DesignReadSteps>,
+    #[cfg(target_arch = "wasm32")]
+    bounds: BoundsPreparation,
     /// Where the design as another build's model cache has it goes, to be shown meanwhile.
     stale_tx: Option<Sender<Session>>,
     /// The feature of that design whose imported STEP file was read last (by `reading`), and
@@ -1569,6 +1659,10 @@ fn start_staged(app: &mut SolveApp) {
             params,
             reading: None,
             opening: None,
+            #[cfg(target_arch = "wasm32")]
+            design_reader: None,
+            #[cfg(target_arch = "wasm32")]
+            bounds: BoundsPreparation::default(),
             stale_tx: shows_stale.then_some(stale_tx),
             read_for: None,
             held: None,
@@ -1587,7 +1681,11 @@ fn start_staged(app: &mut SolveApp) {
 /// time, or, once every solid is in, run the command (which finds the file read) and hand its
 /// result to [`tick`] as a worker would. A file cadmpeg reads runs its command in one frame
 /// ([`cadmpeg_reads`]).
-fn step_staged(running: &mut Running) {
+fn step_staged(
+    running: &mut Running,
+    #[cfg(target_arch = "wasm32")] ctx: &egui::Context,
+    #[cfg(target_arch = "wasm32")] bounds_host: Option<&dyn BrowserBoundsHost>,
+) {
     let Some(staged) = running.staged.as_mut() else { return };
     let progress = running.progress.clone();
     let scope = running.request.scope.clone();
@@ -1597,6 +1695,11 @@ fn step_staged(running: &mut Running) {
         staged.session = None;
         staged.reading = None;
         staged.opening = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            staged.design_reader = None;
+            staged.bounds.pending = None;
+        }
         staged.held = None;
     };
     if staged.session.is_none() {
@@ -1612,6 +1715,15 @@ fn step_staged(running: &mut Running) {
     }
     let began = web_time::Instant::now();
     let in_budget = || began.elapsed().as_secs_f64() * 1000.0 < STAGED_FRAME_MS;
+    // The browser has no Home thumbnail job. Its adopted world is meshed as it is drawn.
+    if cfg!(target_arch = "wasm32")
+        && let Some(result) = staged.ran.take()
+    {
+        if let Some(session) = staged.session.take() {
+            send(staged, Ok(Made { session, result, thumbnail: false }));
+        }
+        return;
+    }
     if staged.ran.is_some() {
         let Some(session) = staged.session.as_ref() else { return };
         let world = crate::open_meshing::session_world(session);
@@ -1630,7 +1742,16 @@ fn step_staged(running: &mut Running) {
         return;
     }
     if staged.command == "doc.open" && solidcraft_engine::io::is_design_path(&path) {
-        match step_opening(staged, &progress, scope, &in_budget) {
+        match step_opening(
+            staged,
+            &progress,
+            scope,
+            &in_budget,
+            #[cfg(target_arch = "wasm32")]
+            ctx,
+            #[cfg(target_arch = "wasm32")]
+            bounds_host,
+        ) {
             None => {}
             Some(Ok(result)) => {
                 // Next frames: the meshes ("Preparing the view").
@@ -1727,6 +1848,8 @@ fn step_opening(
     progress: &Arc<Progress>,
     scope: Option<solidcraft_engine::io::vfs::PathScope>,
     in_budget: &dyn Fn() -> bool,
+    #[cfg(target_arch = "wasm32")] ctx: &egui::Context,
+    #[cfg(target_arch = "wasm32")] bounds_host: Option<&dyn BrowserBoundsHost>,
 ) -> Option<Result<Value, String>> {
     use solidcraft_engine::doc::progress::watch;
     use solidcraft_engine::io::vfs::scoped;
@@ -1734,7 +1857,27 @@ fn step_opening(
     let Some(opening) = staged.opening.as_mut() else {
         let params = staged.params.clone();
         let validation = session.validation();
-        match scoped(scope.clone(), || watch(progress.clone(), || solidcraft_engine::OpenSteps::start(&params, validation))) {
+        #[cfg(target_arch = "wasm32")]
+        let started = scoped(scope.clone(), || {
+            watch(progress.clone(), || {
+                let Some(reader) = staged.design_reader.as_mut() else {
+                    match solidcraft_engine::OpenSteps::start_read(&params) {
+                        Ok(Some(reader)) => {
+                            staged.design_reader = Some(reader);
+                            return None;
+                        }
+                        Ok(None) => return Some(Ok(None)),
+                        Err(error) => return Some(Err(error)),
+                    }
+                };
+                let read = reader.step(in_budget)?;
+                staged.design_reader = None;
+                Some(solidcraft_engine::OpenSteps::finish_read(&params, validation, read).map(Some))
+            })
+        })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = scoped(scope.clone(), || watch(progress.clone(), || solidcraft_engine::OpenSteps::start(&params, validation)));
+        match started {
             Ok(Some(mut opening)) => {
                 // Shown while it is evaluated here, a few features a frame ([`show_provisional`]).
                 if let (Some(provisional), Some(tx)) = (opening.take_provisional(), staged.stale_tx.take()) {
@@ -1768,6 +1911,17 @@ fn step_opening(
             staged.read_for = Some(next);
             staged.reading = watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new_selection(&text, body_index)).ok();
             continue;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let mut prepare_bounds = |body: &solidcraft_engine::kernel::Body, body_count| staged.bounds.prepare(body, body_count, bounds_host, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut prepare_bounds = |body: &solidcraft_engine::kernel::Body, _| {
+            let _ = body.exact_bounds();
+            true
+        };
+        let prepared = scoped(scope.clone(), || watch(progress.clone(), || opening.prepare_next(in_budget, &mut prepare_bounds)));
+        if !prepared || !in_budget() {
+            return None;
         }
         let more = scoped(scope.clone(), || watch(progress.clone(), || opening.step()));
         staged.held = None;
@@ -1966,7 +2120,13 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     cancel_ticket_cancelled(app);
     if let Some(running) = &mut app.file_load.running {
-        step_staged(running);
+        step_staged(
+            running,
+            #[cfg(target_arch = "wasm32")]
+            ctx,
+            #[cfg(target_arch = "wasm32")]
+            app.browser_bounds.as_deref(),
+        );
     }
     if let Some(running) = &mut app.file_load.running {
         if !running.cancelled() && running.matches(&app.session) {

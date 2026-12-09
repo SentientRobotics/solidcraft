@@ -1,4 +1,4 @@
-//! One lazy dedicated Worker for the browser shell's Form checks and combined previews.
+//! Lazy dedicated workers for the browser shell's Form operations and exact bounds.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -8,7 +8,8 @@ use solidcraft_engine::forms_prototype::validation::BrowserCheck;
 use solidcraft_ui_egui::forms_prototype::{
     BrowserCheckHost, BrowserCheckOutcome, BrowserPreview, BrowserPreviewHost, BrowserPreviewOutcome, BrowserTransformHost, BrowserTransformOutcome,
 };
-use solidcraft_web::{Kind, frame, frame_bytes, read};
+use solidcraft_ui_egui::{BrowserBoundsHost, BrowserBoundsOutcome};
+use solidcraft_web::{Kind, decode_bounds_reply, frame, frame_bytes, read};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Event, MessageEvent, Worker, WorkerOptions, WorkerType};
 
@@ -104,6 +105,7 @@ enum Finished {
     Check(Sender<BrowserCheckOutcome>),
     Preview(Sender<BrowserPreviewOutcome>),
     Transform(Sender<BrowserTransformOutcome>),
+    Bounds(Sender<BrowserBoundsOutcome>),
 }
 
 impl Finished {
@@ -112,6 +114,7 @@ impl Finished {
             Self::Check(_) => Kind::Checked,
             Self::Preview(_) => Kind::Previewed,
             Self::Transform(_) => Kind::Transformed,
+            Self::Bounds(_) => Kind::Bounded,
         }
     }
 
@@ -125,6 +128,9 @@ impl Finished {
             }
             Self::Transform(done) => {
                 let _ = done.send(result.map(<[u8]>::to_vec));
+            }
+            Self::Bounds(done) => {
+                let _ = done.send(result.and_then(decode_bounds_reply));
             }
         }
     }
@@ -184,9 +190,22 @@ impl BrowserTransformHost for FormCheckWorker {
     }
 }
 
+impl BrowserBoundsHost for FormCheckWorker {
+    fn submit_bounds(
+        &self,
+        request: Vec<u8>,
+        cancelled: Rc<Cell<bool>>,
+        done: Sender<BrowserBoundsOutcome>,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        self.submit_job(Kind::Bounds, request, cancelled, Finished::Bounds(done), ctx)
+    }
+}
+
 impl FormCheckWorker {
     fn submit_job(&self, kind: Kind, request: Vec<u8>, cancelled: Rc<Cell<bool>>, done: Finished, ctx: &egui::Context) -> Result<(), String> {
         let mut state = self.0.borrow_mut();
+        state.cancel_bounds();
         if state.job.is_some() {
             return Err("another Form CAD computation is running".into());
         }
@@ -205,6 +224,7 @@ impl FormCheckWorker {
 
     pub(super) fn poll(&self, ctx: &egui::Context) {
         let mut state = self.0.borrow_mut();
+        state.cancel_bounds();
         if state.port.is_none() {
             return;
         }
@@ -226,6 +246,17 @@ impl FormCheckWorker {
 }
 
 impl State {
+    fn cancel_bounds(&mut self) {
+        if self.job.as_ref().is_some_and(|job| job.done.response() == Kind::Bounded && job.cancelled.get()) {
+            if self.job.as_ref().is_some_and(|job| job.request.is_none()) {
+                self.port = None;
+                self.ready = false;
+                self.deadline = None;
+            }
+            self.job = None;
+        }
+    }
+
     fn progress(&mut self) -> Result<(), String> {
         let clock = now()?;
         let port = self.port.as_ref().ok_or("Form CAD worker disconnected")?;
@@ -234,7 +265,7 @@ impl State {
             let message = message?;
             match read(&message)? {
                 (Kind::Ready, _, _) if !self.ready => self.ready = true,
-                (kind @ (Kind::Checked | Kind::Previewed | Kind::Transformed), id, payload) if self.ready => {
+                (kind @ (Kind::Checked | Kind::Previewed | Kind::Transformed | Kind::Bounded), id, payload) if self.ready => {
                     if !self.job.as_ref().is_some_and(|job| job.id == id && job.request.is_none() && job.done.response() == kind) {
                         return Err("unexpected Form CAD worker job reply".into());
                     }
@@ -256,9 +287,9 @@ impl State {
         if self.ready
             && let Some(request) = self.job.as_mut().and_then(|job| job.request.take())
         {
-            port.worker
-                .post_message(&js_sys::Uint8Array::from(request.as_slice()))
-                .map_err(|e| format!("could not send Form CAD computation: {e:?}"))?;
+            let bytes = js_sys::Uint8Array::from(request.as_slice());
+            let transfer = js_sys::Array::of1(&bytes.buffer());
+            port.worker.post_message_with_transfer(&bytes, &transfer).map_err(|e| format!("could not send CAD computation: {e:?}"))?;
             self.deadline = Some(clock + TIMEOUT_MS);
         }
         Ok(())

@@ -7089,6 +7089,14 @@ Shape { geometry Box { size 2 2 2 } }",
             state.bodies.iter().map(|b| (b.name.to_string(), b.body.face_count(), b.body.edge_count())).collect::<Vec<_>>()
         };
         assert_eq!(shape(&mut opened), shape(&mut s), "the design opens as it was saved");
+        let mut staged = super::open_steps::OpenSteps::start(&json!({"path": path}), opened.validation()).unwrap().unwrap();
+        assert_eq!(staged.progress(), (1, 2), "the import is ready and the next feature is still pending");
+        assert!(!staged.step(), "only the feature after the saved import is evaluated");
+        let mut staged_open = Session::default();
+        staged.finish(&mut staged_open).unwrap();
+        assert_eq!(staged_open.model.results[0].ms.to_bits(), saved_ms.to_bits());
+        assert_eq!(shape(&mut staged_open), shape(&mut opened));
+        assert!(staged_open.model.is_current(&staged_open.doc));
         opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
         assert!(opened.model.is_current(&opened.doc), "and is edited as any design");
     }

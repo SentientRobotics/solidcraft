@@ -142,3 +142,13 @@ It creates a synthetic 30 × 20 × 10 mm box, saves it, opens the saved design a
 Each run uses a free local server port; it never controls an existing browser.
 The smoke runs in the WebAssembly job in the merge queue, for a group that touches the web app or
 what it builds from, and nightly; pull requests skip it so their CI stays fast. The full API and offline tests still run in Pages.
+
+To measure a large design open, build the release web app and pass a local copy of a `.sc` file.
+
+```sh
+cargo xtask web-api-test --site dist/web --open-design /path/to/design.sc
+```
+
+The test uses the embedded app's host provider in Chrome with WebGL2. It reports the longest
+startup task separately and fails if any main-thread task exceeds 1 second during open or the
+first frames after the last body is submitted.

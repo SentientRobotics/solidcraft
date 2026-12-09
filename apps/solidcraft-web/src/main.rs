@@ -511,11 +511,13 @@ mod web {
     }
     struct Shell {
         app: SolveApp,
+        opening_meshes: bool,
         launch: crate::Launch,
         linked: crate::linked::Download,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
+        bounds_worker: Rc<crate::form_check_worker::FormCheckWorker>,
         files: Rc<Files>,
         /// `?embed=app`: the host page's files.
         host: Option<Rc<crate::host::Host>>,
@@ -1524,6 +1526,7 @@ mod web {
             self.fetch_drawing_fonts(ctx);
             self.app.logic(ctx);
             self.form_check_worker.poll(ctx);
+            self.bounds_worker.poll(ctx);
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
@@ -1572,6 +1575,14 @@ mod web {
                 });
             }
             self.app.ui(ui);
+            let opening_meshes = self.app.open_meshing_active();
+            if std::mem::replace(&mut self.opening_meshes, opening_meshes)
+                && !opening_meshes
+                && !self.app.session.provisional
+                && let Some(performance) = web_sys::window().and_then(|window| window.performance())
+            {
+                let _ = performance.mark("solidcraft-open-rendered");
+            }
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             let ctx = ui.ctx().clone();
@@ -1771,9 +1782,11 @@ mod web {
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
+                        let bounds_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
                         let mut app = SolveApp::new(Session::default(), services)
                             .with_control(receiver)
-                            .with_browser_form_check(form_check_worker.clone());
+                            .with_browser_form_check(form_check_worker.clone())
+                            .with_browser_bounds(bounds_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
                         app.embed_app = launch.app;
@@ -1832,11 +1845,13 @@ mod web {
                         let full_url = window.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
                         Ok(Box::new(Shell {
                             app,
+                            opening_meshes: false,
                             launch,
                             linked,
                             full_url,
                             api,
                             form_check_worker,
+                            bounds_worker,
                             files,
                             host,
                             autosaved_at: f64::NEG_INFINITY,

@@ -81,12 +81,14 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(240);
 const SLOW_NETWORK_WAIT: Duration = Duration::from_secs(3);
 /// Where Mode::SignIn redirects to (on `localhost`: another origin than the 127.0.0.1 app).
 const SIGN_IN: &str = "/sign-in";
+const OPEN_FIXTURE: &str = "/open-performance.sc";
+const OPEN_TASK_LIMIT_MS: f64 = 1000.0;
 /// How many requests Chrome sends to one server at a time over HTTP/1.1; the rest wait for a
 /// free connection.
 const CONNECTIONS_PER_SERVER: usize = 6;
 
 /// Exercise the real browser build's command bridge, using the same Chrome harness as the offline test.
-pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
+pub fn run_api(site: &str, smoke: bool, open_design: Option<&Path>) -> Result<(), String> {
     let site = std::fs::canonicalize(site).map_err(|e| format!("{site}: {e}; build apps/solidcraft-web with trunk first"))?;
     if !site.join("index.html").is_file() {
         return Err(format!("{}: index.html missing; build apps/solidcraft-web with trunk first", site.display()));
@@ -94,9 +96,21 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     let chrome = find_chrome().ok_or("web-api-test: Chrome not found (set CHROME to its executable)")?;
     let work = TempDir::new()?;
     let server = Server::start(site.clone())?;
-    server.set(Mode::Serve(site));
+    let measuring_open = open_design.is_some();
+    if let Some(path) = open_design {
+        let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !path.is_file() {
+            return Err(format!("{}: expected a saved SolidCraft design", path.display()));
+        }
+        server.set(Mode::MeasureOpen { site, fixture: path });
+    } else {
+        server.set(Mode::Serve(site));
+    }
     let browser = Chrome::launch(&chrome, &work.0.join("profile"))?;
     let mut cdp = browser.connect()?;
+    if measuring_open {
+        return open_performance_test(&mut cdp, server.port);
+    }
     let downloads = work.0.join("downloads");
     std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
     cdp.call("Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": &downloads}))?;
@@ -143,6 +157,85 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     println!("web-api-test: {}", views_test(&browser, server.port)?);
     Ok(())
 }
+
+fn open_performance_test(cdp: &mut Cdp, port: u16) -> Result<(), String> {
+    cdp.call("Page.enable", json!({}))?;
+    cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": OPEN_PERFORMANCE_OBSERVER}))?;
+    cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false}))?;
+    cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}?embed=app&webgl")}))?;
+    wait_for(cdp, "!!window.solidcraft && !document.getElementById('solidcraft_loading')", "open performance: the browser API is ready", |v| {
+        v == true
+    })?;
+    let result = cdp.eval(&format!("{OPEN_PERFORMANCE_TEST}({OPEN_FIXTURE:?}, {OPEN_TASK_LIMIT_MS})"))?;
+    let startup = result["startupTaskMs"].as_f64().ok_or_else(|| format!("open performance: no startup measurement: {result}"))?;
+    let longest = result["openTaskMs"].as_f64().ok_or_else(|| format!("open performance: no open measurement: {result}"))?;
+    println!("web-api-test open performance: longest startup task {startup:.1} ms, longest observed open task {longest:.1} ms");
+    if longest > OPEN_TASK_LIMIT_MS {
+        return Err(format!("opening the design blocked Chrome's main thread for {longest:.1} ms (budget {OPEN_TASK_LIMIT_MS:.0} ms)"));
+    }
+    let elapsed = result["elapsedMs"].as_f64().ok_or_else(|| format!("open performance: no rendered frame: {result}"))?;
+    println!("web-api-test open performance: final model submitted after {elapsed:.1} ms");
+    Ok(())
+}
+
+const OPEN_PERFORMANCE_OBSERVER: &str = r#"
+const openTasks = [];
+const openObserver = new PerformanceObserver(list => openTasks.push(...list.getEntries()));
+openObserver.observe({type: 'longtask', buffered: true});
+"#;
+
+const OPEN_PERFORMANCE_TEST: &str = r#"
+(async (fixture, budgetMs) => {
+    if (!PerformanceObserver.supportedEntryTypes.includes('longtask')) throw new Error('Chrome does not report long tasks');
+    const app = window.solidcraft;
+    const design = 'performance.sc';
+    app.host({
+        async read({path}) {
+            if (path !== design) return null;
+            const response = await fetch(fixture);
+            if (!response.ok) throw new Error(`design download: HTTP ${response.status}`);
+            return await response.arrayBuffer();
+        },
+    });
+    const rendered = 'solidcraft-open-rendered';
+    performance.clearMarks(rendered);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const started = performance.now();
+    let failure;
+    app.open(design).then(opened => {
+        if (!opened) failure = new Error('the host design did not open');
+    }, error => { failure = error; });
+
+    const longest = inRange => openTasks.reduce((max, task) =>
+        inRange(task) ? Math.max(max, task.duration) : max, 0);
+    let renderMark;
+    let measuredThrough;
+    while (performance.now() < started + 180_000) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        openTasks.push(...openObserver.takeRecords());
+        if (!renderMark) {
+            renderMark = performance.getEntriesByName(rendered, 'mark').find(mark => mark.startTime >= started);
+            if (renderMark) {
+                // The UI marks submission. Include the painting that follows it.
+                requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+                    measuredThrough = performance.now();
+                })));
+            }
+        }
+        const openTaskMs = longest(task =>
+            task.startTime + task.duration > started && task.startTime <= (measuredThrough ?? Infinity));
+        if (openTaskMs > budgetMs || measuredThrough !== undefined) {
+            return {
+                startupTaskMs: longest(task => task.startTime + task.duration <= started),
+                openTaskMs,
+                elapsedMs: renderMark && renderMark.startTime - started,
+            };
+        }
+        if (failure) throw failure;
+    }
+    throw new Error('timed out waiting for the full model to render');
+})
+"#;
 
 /// One launch, a synthetic saved design opened through the real UI thread, and three
 /// token-correlated frames after camera changes. The full API and offline tests remain separate.
@@ -1424,6 +1517,10 @@ impl Drop for TempDir {
 enum Mode {
     /// Online, serving this build.
     Serve(PathBuf),
+    MeasureOpen {
+        site: PathBuf,
+        fixture: PathBuf,
+    },
     /// Offline: connections close unanswered.
     Refuse,
     /// Flaky: the build's `build.json` and `sw.js` come; its files fail.
@@ -1602,6 +1699,21 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     let small = file.is_some_and(|f| ["build.json", "sw.js"].contains(&f));
     let (dir, flaky, slow_check) = match mode {
         Mode::Serve(dir) => (dir, false, false),
+        Mode::MeasureOpen { fixture, .. } if path == OPEN_FIXTURE => {
+            if let Ok(mut file) = std::fs::File::open(fixture)
+                && let Ok(metadata) = file.metadata()
+                && write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    metadata.len()
+                )
+                .is_ok()
+            {
+                let _ = std::io::copy(&mut file, &mut stream);
+            }
+            return;
+        }
+        Mode::MeasureOpen { site, .. } => (site, false, false),
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {

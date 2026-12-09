@@ -841,12 +841,7 @@ pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut Package
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
 fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
-    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
-    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
-        return Err(invalid("container version"));
-    }
-    let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
-    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
+    let (manifest, standing) = read_geometry_key(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
     if validate {
         #[cfg(test)]
@@ -857,7 +852,39 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
     }
-    let count = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("model cache number"));
+    let parts = cache_slices(&manifest, &data)?;
+    let decoded = solidcraft_kernel::map_on_threads(&parts, 16, |bytes| decode_cached_body(bytes));
+    let unique = decoded.into_iter().map(Option::flatten).collect::<Option<Vec<_>>>().ok_or_else(|| invalid("cached body"))?;
+    finish_geometry(manifest, unique, standing)
+}
+
+pub(super) async fn read_geometry_in_steps<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
+    use super::read_steps::yield_once;
+    let (manifest, standing) = read_geometry_key(reader, document)?;
+    let (data, hash) = reader.read_part_in_steps(PAYLOAD, max_design(), yield_once).await?;
+    if manifest.get("payload").and_then(Value::as_str) != Some(hash.as_str()) {
+        return Err(invalid("model cache payload key"));
+    }
+    let parts = cache_slices(&manifest, &data)?;
+    let mut unique = Vec::with_capacity(parts.len());
+    for bytes in parts {
+        unique.push(decode_cached_body(bytes).ok_or_else(|| invalid("cached body"))?);
+        yield_once().await;
+    }
+    finish_geometry(manifest, unique, standing)
+}
+
+fn read_geometry_key<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(Value, CacheStanding)> {
+    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
+    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
+        return Err(invalid("container version"));
+    }
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
+    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
+    Ok((manifest, standing))
+}
+
+fn cache_slices<'a>(manifest: &Value, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
     let slices = manifest
         .get("slices")
         .and_then(Value::as_array)
@@ -876,8 +903,14 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
     if end != data.len() {
         return Err(invalid("trailing cached data"));
     }
-    let decoded = solidcraft_kernel::map_on_threads(&parts, 16, |bytes| decode_cached_body(bytes));
-    let unique = decoded.into_iter().map(Option::flatten).collect::<Option<Vec<_>>>().ok_or_else(|| invalid("cached body"))?;
+    Ok(parts)
+}
+
+fn count(v: Option<&Value>) -> Result<usize> {
+    v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("model cache number"))
+}
+
+fn finish_geometry(mut manifest: Value, unique: Vec<solidcraft_kernel::Body>, standing: CacheStanding) -> Result<(SavedModel, CacheStanding)> {
     let body = |v: Option<&Value>| unique.get(count(v)?).ok_or_else(|| invalid("cached body index"));
     let shares = manifest
         .get("shares")

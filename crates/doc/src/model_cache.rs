@@ -1745,6 +1745,16 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_inner(doc, saved, false).map(|(model, _)| model)
+    }
+
+    /// Adopt the saved model, leaving the tail after trusted leading imports for a staged caller.
+    /// The index is the next feature to evaluate. All other saves use normal cache adoption.
+    pub fn adopt_in_steps(doc: &Document, saved: &SavedModel) -> Result<(Model, Option<usize>)> {
+        Self::adopt_inner(doc, saved, true)
+    }
+
+    fn adopt_inner(doc: &Document, saved: &SavedModel, staged: bool) -> Result<(Model, Option<usize>)> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -2012,6 +2022,14 @@ impl Model {
             poses,
             ..Model::default()
         };
+        let deferred = staged
+            && taken_imports > 0
+            && taken_imports < marker.min(doc.features.len())
+            && model.results.iter().skip(taken_imports).all(|result| result.unkept)
+            && model.results.iter().take(taken_imports).all(|result| !result.unkept && !result.skipped);
+        if deferred {
+            return Ok((model, Some(taken_imports)));
+        }
         if unkept > 0 || posed {
             drop(pass1_cache);
             // The features whose state the file did not keep, each evaluated again from the state
@@ -2066,7 +2084,7 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
-        Ok(model)
+        Ok((model, None))
     }
 }
 
