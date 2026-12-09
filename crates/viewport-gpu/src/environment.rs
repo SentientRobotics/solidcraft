@@ -252,38 +252,60 @@ pub(crate) fn prefilter(studio: Equirect) -> (Vec<Equirect>, Equirect) {
     (levels, diffuse)
 }
 
-/// The split-sum environment BRDF at (`nv`, perceptual `roughness`): the scale A and bias B on
-/// F0 (Khronos glTF-IBL-Sampler `LUT`, GGX with height-correlated Smith visibility), `samples`
-/// Hammersley GGX half vectors.
-fn dfg_at(nv: f32, roughness: f32, samples: u32) -> [f32; 2] {
-    let v = [(1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv];
+/// Squared GGX alpha for a perceptual roughness.
+fn ggx_a2(roughness: f32) -> f32 {
     let alpha = roughness * roughness;
-    let a2 = alpha * alpha;
+    alpha * alpha
+}
+
+/// Hammersley half vectors for a row of the environment BRDF table. They depend on roughness
+/// only, so every column in that row integrates the same vectors.
+fn dfg_halves(a2: f32, samples: u32) -> Vec<[f32; 3]> {
+    (0..samples)
+        .map(|i| {
+            let (e1, e2) = hammersley(i, samples);
+            let phi = 2.0 * PI * e1;
+            let cos = ((1.0 - e2) / (1.0 + (a2 - 1.0) * e2)).sqrt();
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            [sin * phi.cos(), sin * phi.sin(), cos]
+        })
+        .collect()
+}
+
+/// The split-sum environment BRDF at `nv`: the scale A and bias B on F0, integrated with
+/// height-correlated Smith visibility over the half vectors of this roughness.
+fn integrate_dfg(nv: f32, a2: f32, halves: &[[f32; 3]]) -> [f32; 2] {
+    let v = [(1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv];
+    let view_visibility = (nv * nv * (1.0 - a2) + a2).sqrt();
     let (mut a, mut b) = (0.0f32, 0.0f32);
-    for i in 0..samples {
-        let (e1, e2) = hammersley(i, samples);
-        let phi = 2.0 * PI * e1;
-        let cos = ((1.0 - e2) / (1.0 + (a2 - 1.0) * e2)).sqrt();
-        let sin = (1.0 - cos * cos).max(0.0).sqrt();
-        let h = [sin * phi.cos(), sin * phi.sin(), cos];
+    for &h in halves {
         let vh = dot(v, h);
         let nl = (2.0 * vh * h[2] - v[2]).clamp(0.0, 1.0);
         if nl > 0.0 {
-            let visibility = 0.5 / (nl * (nv * nv * (1.0 - a2) + a2).sqrt() + nv * (nl * nl * (1.0 - a2) + a2).sqrt());
-            let v_pdf = visibility * vh.clamp(0.0, 1.0) * nl / cos.max(1e-6);
+            let visibility = 0.5 / (nl * view_visibility + nv * (nl * nl * (1.0 - a2) + a2).sqrt());
+            let v_pdf = visibility * vh.clamp(0.0, 1.0) * nl / h[2].max(1e-6);
             let fc = (1.0 - vh.clamp(0.0, 1.0)).powi(5);
             a += (1.0 - fc) * v_pdf;
             b += fc * v_pdf;
         }
     }
-    [4.0 * a / samples as f32, 4.0 * b / samples as f32]
+    [4.0 * a / halves.len() as f32, 4.0 * b / halves.len() as f32]
 }
 
 /// The environment-BRDF table: row `y` at roughness `(y + ½) / DFG_SIZE`, column `x` at n·v
 /// `(x + ½) / DFG_SIZE`, (A, B, 0) per texel.
 fn dfg() -> Vec<[f32; 3]> {
     let at = |i: usize| (i as f32 + 0.5) / DFG_SIZE as f32;
-    (0..DFG_SIZE).flat_map(|y| (0..DFG_SIZE).map(move |x| (x, y))).map(|(x, y)| dfg_at(at(x), at(y), DFG_SAMPLES)).map(|[a, b]| [a, b, 0.0]).collect()
+    let mut table = Vec::with_capacity(DFG_SIZE * DFG_SIZE);
+    for y in 0..DFG_SIZE {
+        let a2 = ggx_a2(at(y));
+        let halves = dfg_halves(a2, DFG_SAMPLES);
+        table.extend((0..DFG_SIZE).map(|x| {
+            let [a, b] = integrate_dfg(at(x), a2, &halves);
+            [a, b, 0.0]
+        }));
+    }
+    table
 }
 
 /// The IEEE half-float bits nearest `f` (non-negative radiance; past the largest half, the
@@ -519,6 +541,10 @@ mod tests {
 
     #[test]
     fn the_brdf_table_matches_known_values() {
+        let dfg_at = |nv, roughness, samples| {
+            let a2 = ggx_a2(roughness);
+            integrate_dfg(nv, a2, &dfg_halves(a2, samples))
+        };
         // Mirror: Schlick's Fresnel exactly, A + B = 1.
         for nv in [0.1f32, 0.25, 0.5, 1.0] {
             let [a, b] = dfg_at(nv, 0.0, 64);

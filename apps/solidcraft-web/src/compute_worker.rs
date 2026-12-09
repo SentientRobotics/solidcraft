@@ -1,9 +1,9 @@
-//! The Forms compute worker: the app's own wasm, run in a dedicated worker.
+//! The compute worker: the app's own wasm, run in a dedicated worker.
 //!
 //! `compute-worker.js` loads the page's wasm-bindgen script and instantiates the page's compiled
 //! wasm in a worker (`form_check_worker.rs` starts it), so the browser downloads and compiles the
 //! app once. Its `main` comes here first: in a worker this answers the page's Form CAD checks,
-//! combined previews and transforms, and never builds the UI or asks for a GPU.
+//! combined previews, transforms and exact bounds. It never builds the UI or asks for a GPU.
 
 use solidcraft_engine::forms_prototype::BrowserTransform;
 use solidcraft_engine::forms_prototype::validation::BrowserCheck;
@@ -24,6 +24,12 @@ pub(crate) fn start() -> bool {
                 Kind::Check => (Kind::Checked, BrowserCheck::run(input).map_err(|error| error.to_string())?),
                 Kind::Preview => (Kind::Previewed, BrowserPreview::run(input)?),
                 Kind::Transform => (Kind::Transformed, BrowserTransform::run(input).map_err(|error| error.to_string())?),
+                Kind::Bounds => {
+                    let body = solidcraft_engine::kernel::decode_native_body(input).map_err(|error| error.to_string())?;
+                    let bounds = body.exact_bounds().map_err(|error| error.to_string())?;
+                    let values = [bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z];
+                    (Kind::Bounded, values.into_iter().flat_map(f64::to_le_bytes).collect())
+                }
                 _ => return Err("unexpected Form CAD worker request".into()),
             };
             frame(kind, id, &response).map_err(str::to_owned)

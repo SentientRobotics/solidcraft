@@ -273,6 +273,8 @@ pub(crate) mod frame_watch;
 mod history_off_thread_tests;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
+#[cfg(target_arch = "wasm32")]
+pub use file_load::{BrowserBoundsHost, BrowserBoundsOutcome};
 pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
 #[cfg(test)]
 mod blend_arrow_tests;
@@ -880,6 +882,8 @@ pub struct SolveApp {
     pub(crate) forms_prototype: Box<forms_prototype::State>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) browser_form_check: Option<std::rc::Rc<dyn forms_prototype::BrowserCheckHost>>,
+    #[cfg(target_arch = "wasm32")]
+    browser_bounds: Option<std::rc::Rc<dyn BrowserBoundsHost>>,
     /// Compact browser embed: retain model panels and joint controls without application chrome.
     pub embedded: bool,
     /// Editing embed (#8517): the host page owns the files and the window's chrome. No
@@ -1425,6 +1429,8 @@ impl SolveApp {
             forms_prototype: Default::default(),
             #[cfg(target_arch = "wasm32")]
             browser_form_check: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_bounds: None,
             session,
             ui: UiState::default(),
             shell: Default::default(),
@@ -1693,6 +1699,12 @@ impl SolveApp {
     /// shows in its place.
     pub fn tr_command<'a>(&self, id: &str, label: &'a str) -> &'a str {
         solidcraft_ui_text::Locale::for_language(&self.preferences.language).command(id, label)
+    }
+
+    /// Whether the open is still preparing or drawing its parts.
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_meshing_active(&self) -> bool {
+        open_meshing::active(self)
     }
 
     /// Draw the viewport on the GPU (eframe's wgpu render state, with the app's depth and
@@ -2121,6 +2133,12 @@ impl SolveApp {
     #[cfg(target_arch = "wasm32")]
     pub fn with_browser_form_check(mut self, host: std::rc::Rc<dyn forms_prototype::BrowserCheckHost>) -> Self {
         self.browser_form_check = Some(host);
+        self
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_browser_bounds(mut self, host: std::rc::Rc<dyn BrowserBoundsHost>) -> Self {
+        self.browser_bounds = Some(host);
         self
     }
 

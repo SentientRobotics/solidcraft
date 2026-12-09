@@ -11,6 +11,7 @@ mod drawing;
 mod import_cache;
 mod native_cache;
 mod provenance;
+mod read_steps;
 mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
@@ -20,6 +21,7 @@ pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
 };
+pub use read_steps::DesignReadSteps;
 pub use text::{design_text, large_file_text};
 pub use thumbnail::{THUMBNAIL_SIZE, read_design_thumbnail, read_design_thumbnail_file};
 
@@ -1444,17 +1446,7 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     #[cfg(target_arch = "wasm32")]
     let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
-        let mut bytes = Vec::new();
-        source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
-        return Ok(DesignFile {
-            doc: crate::read_design(&bytes)?,
-            disk: disk.map(|stamp| stamp.with_bytes(&bytes)),
-            model: None,
-            signed: false,
-            chain: None,
-            report: None,
-            stale: None,
-        });
+        return read_plain_design(source, disk);
     }
     let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
@@ -1478,6 +1470,20 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     #[cfg(not(target_arch = "wasm32"))]
     let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale })
+}
+
+fn read_plain_design(source: FileSource, disk: Option<crate::design_lock::FileStamp>) -> Result<DesignFile> {
+    let mut bytes = Vec::new();
+    source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+    Ok(DesignFile {
+        doc: crate::read_design(&bytes)?,
+        disk: disk.map(|stamp| stamp.with_bytes(&bytes)),
+        model: None,
+        signed: false,
+        chain: None,
+        report: None,
+        stale: None,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4130,6 +4136,56 @@ mod tests {
             let _ = reader.geometry_before_document();
             assert_eq!(reader.read_document().unwrap_err().to_string(), expected);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn staged_read_matches_the_regular_open_and_checks_cache_and_blob_bytes() {
+        let mut doc = document();
+        let FeatureKind::Import { step, .. } = &mut doc.features[0].kind else { panic!("expected a STEP import") };
+        *step = format!("ISO-10303-21;\n/* {} */\nEND-ISO-10303-21;", "a".repeat(2 << 20)).into();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open.sc");
+        let path = path.to_str().unwrap();
+        let staged_read = |bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            let mut read = DesignReadSteps::start(path, false).unwrap();
+            let mut pending = 0;
+            let result = loop {
+                if let Some(result) = read.step(&|| false) {
+                    break result;
+                }
+                pending += 1;
+                assert!(pending < 100);
+            };
+            assert!(pending > 1, "large STEP blobs yield between pieces");
+            result
+        };
+        let original_parts = parts(&bytes);
+        for (bad_cache, signed) in [(false, false), (true, false), (false, true)] {
+            let mut entries = original_parts.clone();
+            if bad_cache {
+                entries.get_mut("cache/bodies.bin").unwrap()[0] ^= 1;
+            }
+            if signed {
+                entries.insert(provenance::ENTRY.into(), b"unreadable provenance".to_vec());
+            }
+            let altered = if bad_cache || signed { package(&entries) } else { bytes.clone() };
+            let staged = staged_read(&altered).unwrap();
+            let regular = read_design_file_once(path, None::<fn(DesignPreview)>, false).unwrap();
+            assert_eq!(staged.doc.to_json(), regular.doc.to_json());
+            assert_eq!(staged.signed, signed);
+            if bad_cache || signed {
+                assert!(staged.model.is_none() && staged.stale.is_none());
+            } else {
+                assert_eq!(staged.model.unwrap().records, regular.model.unwrap().records);
+            }
+        }
+        let mut entries = original_parts;
+        let large_step = entries.iter_mut().find(|(name, bytes)| name.ends_with(".step") && bytes.len() > (2 << 20)).unwrap().1;
+        large_step[0] ^= 1;
+        assert!(staged_read(&package(&entries)).err().unwrap().to_string().contains("blob hash mismatch"));
     }
 
     #[test]

@@ -482,6 +482,56 @@ impl<R: Read + Seek> Reader<R> {
         Ok(value)
     }
 
+    /// Read and hash one part, yielding between chunks. The normal ZIP reader still enforces
+    /// compression and CRC checks, and the declared length still caps inflation.
+    pub async fn read_part_in_steps(&mut self, name: &str, limit: usize, mut pause: impl AsyncFnMut()) -> Result<(Vec<u8>, String), FormatError> {
+        const CHUNK: usize = 1 << 20;
+        let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
+        let length = usize::try_from(part.size()).ok().filter(|&size| size <= limit).ok_or_else(|| invalid("part too large"))?;
+        let mut part = part.take((length as u64).saturating_add(1));
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| invalid("could not reserve required part"))?;
+        let mut hash = Sha256::new();
+        let mut chunk = vec![0; length.saturating_add(1).min(CHUNK)];
+        loop {
+            let n = match part.read(&mut chunk) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read.map_err(invalid)?,
+            };
+            if n == 0 {
+                break;
+            }
+            if n > length - bytes.len() {
+                return Err(invalid("part too large or length mismatch"));
+            }
+            let piece = &chunk[..n];
+            hash.update(piece);
+            bytes.extend_from_slice(piece);
+            if length > CHUNK {
+                pause().await;
+            }
+        }
+        if bytes.len() != length {
+            return Err(invalid("part too large or length mismatch"));
+        }
+        Ok((bytes, hex(&hash.finalize().into())))
+    }
+
+    /// Cache a validated blob before document hydration. The normal reader still counts each
+    /// reference against the expanded budget as the document resolves it.
+    pub async fn preload_blob_in_steps(&mut self, name: &str, extension: &str, pause: impl AsyncFnMut()) -> Result<(), FormatError> {
+        let hash = blob_digest(name, extension)?;
+        if !self.blobs.contains_key(name) {
+            let limit = (self.limits.part_limit)(name);
+            let (bytes, actual) = self.read_part_in_steps(name, limit, pause).await?;
+            if actual != hash {
+                return Err(invalid(format!("blob hash mismatch: {name}")));
+            }
+            self.blobs.insert(name.to_owned(), bytes);
+        }
+        Ok(())
+    }
+
     /// The blob `value`'s `field` names, of this extension, within its part limit.
     pub fn blob(&mut self, value: &Value, field: &str, extension: &str) -> Result<&[u8], FormatError> {
         let limit = (self.limits.part_limit)(&format!("blob.{extension}"));
@@ -504,11 +554,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`Reader::blob_named`] within `limit` bytes. Its hash is checked when it is first read, and
     /// every reference counts against the resolved budget.
     pub fn limited_blob_named(&mut self, name: &str, extension: &str, limit: usize) -> Result<&[u8], FormatError> {
-        let hash = name
-            .strip_prefix("blobs/")
-            .and_then(|n| n.strip_suffix(&format!(".{extension}")))
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-            .ok_or_else(|| invalid("invalid blob reference"))?;
+        let hash = blob_digest(name, extension)?;
         if !self.blobs.contains_key(name) {
             let bytes = self.limited_part(name, limit)?;
             if digest(&bytes) != hash {
@@ -529,6 +575,13 @@ impl<R: Read + Seek> Reader<R> {
             .ok_or_else(|| invalid("resolved payloads too large"))?;
         Ok(bytes)
     }
+}
+
+fn blob_digest<'a>(name: &'a str, extension: &str) -> Result<&'a str, FormatError> {
+    name.strip_prefix("blobs/")
+        .and_then(|n| n.strip_suffix(&format!(".{extension}")))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .ok_or_else(|| invalid("invalid blob reference"))
 }
 
 /// A small PNG picture of the file, kept in the container as a disposable cache keyed to the

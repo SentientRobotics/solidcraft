@@ -208,7 +208,7 @@ commands:
                   50 ms counted), with nothing active, a component active and one isolated;
                   a table on stdout (crates/ui-egui/src/perf_big_tests.rs; SOLIDCRAFT_PERF_BIG_SCALE,
                   _ONLY and _JSON). Not part of ci
-  web-api-test [--site DIR] [--smoke]  Test the real browser build (default: dist/web); --smoke checks startup, frames and opening a design
+  web-api-test [--site DIR] [--smoke | --open-design FILE]  Test the real browser build (default: dist/web)
   web-offline-test [--site DIR]
                   check in headless Chrome that the web app works offline and updates to a new
                   build (a stand-in app, or the web build in DIR such as dist/web)
@@ -298,7 +298,14 @@ fn main() -> ExitCode {
         Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
-            web_offline_test::run_api(site, rest.contains(&"--smoke"))
+            let open_design = rest.iter().position(|a| *a == "--open-design");
+            match open_design {
+                Some(i) => match rest.get(i + 1).filter(|arg| !arg.starts_with("--")) {
+                    Some(path) if !rest.contains(&"--smoke") => web_offline_test::run_api(site, false, Some(Path::new(path))),
+                    _ => Err("usage: cargo xtask web-api-test [--site DIR] --open-design FILE".into()),
+                },
+                None => web_offline_test::run_api(site, rest.contains(&"--smoke"), None),
+            }
         }
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
